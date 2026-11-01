@@ -6,6 +6,7 @@ The file is [store] products in mkit.toml (e.g. store/products.toml):
 
     [pricing]                     # how an anchor USD price becomes local prices
     pin_nominal = ["USD", "EUR", "GBP"]   # 4.99 stays 4.99 in these
+    ending      = "49/99"                 # optional: every region rounded up to a 49 or 99 price
     whole_unit  = ["INR", "BDT"]          # prices like 499, not 4.99
     [pricing.rates]                        # units per USD, refresh by hand
     EUR = 0.86
@@ -53,9 +54,11 @@ refused for new work), monetization.onetimeproducts.purchaseOptions.offers
 and monetization.subscriptions.
 """
 import datetime as _dt
+import math
 import re
 import tomllib
 
+from .. import output
 from ..errors import Conflict, UsageError
 from . import auth
 
@@ -173,13 +176,17 @@ def _check_offers(name, item):
 
 
 def price_for(pricing, currency, usd):
-    """The smallest price in `currency` ending in 99 worth at least `usd`."""
+    """The smallest price in `currency` ending in 99 worth at least `usd`, or,
+    with `ending` under [pricing], the smallest with that ending ("49/99"
+    keeps it closer: 4.12 -> 4.49, 412 -> 449)."""
     if currency in pricing.get('pin_nominal', ['USD', 'EUR', 'GBP']):
         return round(usd, 2)
     rates = pricing.get('rates', {})
     if currency not in rates:
         raise UsageError(f'no rate for {currency} under [pricing.rates]', code='BAD_PRODUCTS')
     want = usd * rates[currency]
+    if pricing.get('ending') in ENDINGS:
+        return ending_price(want, pricing['ending'])
     if currency in pricing.get('whole_unit', []):
         hundreds = 0
         while hundreds * 100 + 99 < want:
@@ -208,6 +215,68 @@ def regional_prices(pricing, usd):
         for region in regions:
             out[region] = (currency, amount)
     return out
+
+
+# Price endings per `[pricing] ending`, in cents: (from amount, step, endings).
+# "49/99" steps up to thousands for big-unit currencies, so 18000 is 18499,
+# not 18049.
+ENDINGS = {
+    '99': ((0, 100, (99,)), (100, 10000, (9900,))),
+    '49/99': ((0, 100, (49, 99)), (100, 10000, (4900, 9900)), (10000, 100000, (49900, 99900))),
+}
+
+
+def ending_price(amount, ending='99'):
+    """The smallest price at or above `amount` with one of the endings:
+    "99": 3.79 -> 3.99, 110 -> 199; "49/99": 1.39 -> 1.49, 110 -> 149,
+    1400 -> 1449, 18000 -> 18499. Whole units from 100 up."""
+    tiers = ENDINGS[ending]
+    _, step, offsets = next(t for t in reversed(tiers) if amount >= t[0])
+    cents = round(amount * 100)
+    best = min(k * step + o for k in range(cents // step - 1, cents // step + 2) for o in offsets
+               if k >= 0 and k * step + o >= cents)
+    return best / 100 if step == 100 else float(best // 100)
+
+
+def fill_regions(configs, current_configs, converted, pricing, usd, extra):
+    """Every region Play sells in. otherRegionsConfig only reaches markets Play
+    adds later, so a region the file leaves out is sold only if its price is
+    sent: the file's own price first, then what Play already charges there
+    (never changed behind the file's back), then Play's conversion of the USD
+    price, nominal in the pin_nominal currencies.
+
+    With `ending` under [pricing] ("99" or "49/99") the file sets every region
+    instead: Play's conversion rounded up to the next price with that ending,
+    nominal in the pin_nominal currencies, replacing what Play charges now."""
+    out = list(configs)
+    seen = {c['regionCode'] for c in out}
+    current = {c['regionCode']: c for c in current_configs or []}
+    pinned = pricing.get('pin_nominal', ['USD', 'EUR', 'GBP'])
+    ending = pricing.get('ending')
+    if ending is not None and ending not in ENDINGS:
+        raise UsageError(f'[pricing] ending is {" or ".join(map(repr, ENDINGS))} or left out, '
+                         f'not {ending!r}', code='BAD_PRODUCTS')
+    for region in sorted(set(current) | set(converted)):
+        if region in seen:
+            continue
+        if region in current and not (ending and region in converted):
+            out.append(current[region])
+            continue
+        v = converted[region]
+        if v['currency'] in pinned:
+            amount = round(usd, 2)
+        else:
+            amount = ending_price(v['amount'], ending) if ending else v['amount']
+        out.append({'regionCode': region, 'price': money(v['currency'], amount), **extra})
+    return sorted(out, key=lambda c: c['regionCode'])
+
+
+def keep_unmodelled(desired, current, skip=()):
+    """Fields Play holds that the file does not model (a withdrawal right, offer
+    tags), copied into the body: a patch replaces the whole option or plan."""
+    for key, value in (current or {}).items():
+        if key not in desired and key not in skip:
+            desired[key] = value
 
 
 def _listings(item):
@@ -393,7 +462,8 @@ def _offer_regions(option_id, body, current):
                         if c.get('availability') in OFFERABLE}
     desired = body['purchaseOptions'][0]
     if desired['purchaseOptionId'] == option_id:
-        regions |= {c['regionCode'] for c in desired['regionalPricingAndAvailabilityConfigs']}
+        regions |= {c['regionCode'] for c in desired['regionalPricingAndAvailabilityConfigs']
+                    if c.get('availability', 'AVAILABLE') in OFFERABLE}
     return sorted(regions)
 
 
@@ -493,7 +563,7 @@ def _offer_diff(current, body, offer, priced=()):
     return diff
 
 
-def _plan_offers(svc, package, item, body, current, now):
+def _plan_offers(svc, package, pricing, item, body, current, now):
     offers = item.get('offer', [])
     if not offers:
         return []
@@ -519,7 +589,13 @@ def _plan_offers(svc, package, item, body, current, now):
             change = dict(base, action='create', state=None, regions=len(regions))
         else:
             desired = body['purchaseOptions'][0]
-            priced = ({c['regionCode'] for c in desired['regionalPricingAndAvailabilityConfigs']}
+            # The file's own regions and the ones this apply adds; a region
+            # only Play has may be one it will not bill (see _offer_diff).
+            on_play = {c['regionCode'] for o in (current or {}).get('purchaseOptions', []) or []
+                       if o.get('purchaseOptionId') == option_id
+                       for c in o.get('regionalPricingAndAvailabilityConfigs', []) or []}
+            priced = (({c['regionCode'] for c in desired['regionalPricingAndAvailabilityConfigs']} - on_play)
+                      | set(regional_prices(pricing, item['usd']))
                       if desired['purchaseOptionId'] == option_id else set())
             diff = _offer_diff(have, wanted, offer, priced)
             state = have.get('state')
@@ -595,15 +671,28 @@ def plan(svc, package, data, now=None):
     now = now or _dt.datetime.now(_dt.timezone.utc)
     subs = _subscriptions(svc, package)
     changes, offer_changes = [], []
+    rates = {}
+
+    seen = []
+
+    def converted(usd):
+        if usd not in rates:
+            rates[usd] = convert(svc, package, usd, versions=seen)
+        return rates[usd]
     for item in data.get('product', []):
         body = product_body(package, pricing, item)
         current = _get_product(svc, package, item['id'])
-        offer_changes += _plan_offers(svc, package, item, body, current, now)
+        option = next((o for o in (current or {}).get('purchaseOptions', [])
+                       if o.get('purchaseOptionId') == body['purchaseOptions'][0]['purchaseOptionId']), {})
+        body['purchaseOptions'][0]['regionalPricingAndAvailabilityConfigs'] = fill_regions(
+            body['purchaseOptions'][0]['regionalPricingAndAvailabilityConfigs'],
+            option.get('regionalPricingAndAvailabilityConfigs'), converted(item['usd']), pricing,
+            item['usd'], {'availability': 'AVAILABLE'})
+        keep_unmodelled(body['purchaseOptions'][0], option, skip=('state',))
+        offer_changes += _plan_offers(svc, package, pricing, item, body, current, now)
         if current is None:
             changes.append({'kind': 'product', 'id': item['id'], 'action': 'create', 'body': body})
             continue
-        option = next((o for o in current.get('purchaseOptions', [])
-                       if o.get('purchaseOptionId') == body['purchaseOptions'][0]['purchaseOptionId']), {})
         prices = _price_diff(option.get('regionalPricingAndAvailabilityConfigs'),
                              body['purchaseOptions'][0]['regionalPricingAndAvailabilityConfigs'], 'price')
         listing = [l for l in body['listings'] if l not in current.get('listings', [])]
@@ -614,12 +703,16 @@ def plan(svc, package, data, now=None):
     for item in data.get('subscription', []):
         body = subscription_body(pricing, item)
         current = subs.get(item['id'])
+        plan_id = body['basePlans'][0]['basePlanId']
+        base = next((b for b in (current or {}).get('basePlans', []) if b.get('basePlanId') == plan_id), {})
+        body['basePlans'][0]['regionalConfigs'] = fill_regions(
+            body['basePlans'][0]['regionalConfigs'], base.get('regionalConfigs'), converted(item['usd']),
+            pricing, item['usd'], {'newSubscriberAvailability': True})
+        keep_unmodelled(body['basePlans'][0], base, skip=('state',))
         offer_changes += _plan_trial(svc, package, item, body, exists=current is not None)
         if current is None:
             changes.append({'kind': 'subscription', 'id': item['id'], 'action': 'create', 'body': body})
             continue
-        plan_id = body['basePlans'][0]['basePlanId']
-        base = next((b for b in current.get('basePlans', []) if b.get('basePlanId') == plan_id), {})
         prices = _price_diff(base.get('regionalConfigs'), body['basePlans'][0]['regionalConfigs'], 'price')
         listing = [l for l in body['listings'] if l not in current.get('listings', [])]
         if prices or listing or base.get('state') != 'ACTIVE':
@@ -627,6 +720,11 @@ def plan(svc, package, data, now=None):
                             'listings': [l['languageCode'] for l in listing],
                             'state': base.get('state'), 'body': body})
     # Offers last: apply needs their product and purchase option in place first.
+    declared = data.get('regions_version', DEFAULT_REGIONS_VERSION)
+    if seen and seen[0] and seen[0] != declared:
+        output.out.warn(f'Play prices regions at {seen[0]}, the file at {declared}: a region or currency '
+                        f'that differs between them (a new market, a euro switch) is refused on apply. '
+                        f'Set regions_version = "{seen[0]}".')
     return changes + offer_changes
 
 
@@ -666,11 +764,15 @@ def apply(svc, package, data, changes):
                 f'activate {c["id"]}/{plan_id}')
 
 
-def convert(svc, package, amount, currency='USD'):
+def convert(svc, package, amount, currency='USD', versions=None):
+    """Play's own conversion of an amount into every region it sells in. The
+    regions version Play answered at is added to [versions] when given."""
     units = int(amount)
     body = {'price': {'currencyCode': currency, 'units': str(units),
                       'nanos': int(round((amount - units) * 1e9))}}
     resp = auth.retry(lambda: svc.monetization().convertRegionPrices(packageName=package, body=body),
                       'convert prices')
+    if versions is not None:
+        versions.append((resp.get('regionVersion') or {}).get('version'))
     return {region: {'currency': v['price']['currencyCode'], 'amount': amount_of(v['price'])}
             for region, v in resp.get('convertedRegionPrices', {}).items()}

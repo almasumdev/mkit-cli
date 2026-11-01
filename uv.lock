@@ -427,9 +427,10 @@ wheels = [
 ]
 
 [[package]]
-name = "mkit"
+name = "mkit-cli"
 source = { editable = "." }
 dependencies = [
+    { name = "cryptography" },
     { name = "google-api-python-client" },
     { name = "google-auth" },
     { name = "pillow" },
@@ -443,6 +444,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "cryptography", specifier = ">=42" },
     { name = "google-api-python-client", specifier = ">=2.150" },
     { name = "google-auth", specifier = ">=2.35" },
     { name = "pillow", specifier = ">=11" },

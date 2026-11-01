@@ -245,3 +245,12 @@ def test_a_staged_rollout_refuses_a_locale_it_does_not_know(tmp_path):
     with pytest.raises(Exception) as e:
         store.plan(_Edit(), p, 'flutter', only={'de'})
     assert e.value.code == 'UNKNOWN_LOCALE'
+
+
+def test_rate_priced_regions_follow_the_ending():
+    pricing = {'ending': '49/99', 'rates': {'INR': 95.0, 'TRY': 49.7, 'CAD': 1.40}}
+    assert money.price_for(pricing, 'INR', 3.99) == 399.0      # 379 -> 399
+    assert money.price_for(pricing, 'TRY', 3.99) == 199.0      # 198.3 -> 199
+    assert money.price_for(pricing, 'CAD', 3.99) == 5.99       # 5.59 -> 5.99
+    assert money.price_for({**pricing, 'rates': {'CAD': 1.36}}, 'CAD', 3.99) == 5.49
+    assert money.price_for(pricing, 'USD', 3.99) == 3.99       # pinned stays nominal

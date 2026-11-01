@@ -3,16 +3,19 @@
 [![tests](https://github.com/almasumdev/mkit-cli/actions/workflows/tests.yml/badge.svg)](https://github.com/almasumdev/mkit-cli/actions/workflows/tests.yml)
 [![licence: MIT](https://img.shields.io/badge/licence-MIT-blue.svg)](https://github.com/almasumdev/mkit-cli/blob/main/LICENSE)
 
-One command-line tool for everything around an Android app that is not writing
-it: build and install on a device, release to Google Play, keep the store
-listing, screenshots, data safety and in-app products in your repo, read
-installs, vitals, crashes and reviews, check search rank, and drive the
-Firebase side (Firestore rules, Remote Config, an in-app update document).
+One command-line tool for everything around a mobile app that is not writing
+it: build and install on a device, release to Google Play, TestFlight and the
+App Store, keep the Play listing, screenshots, data safety and in-app products
+in your repo, read installs, vitals, crashes and reviews, check search rank, and
+drive the Firebase side (Firestore rules, Remote Config, an in-app update
+document).
 
-Flutter and native Kotlin apps, including apps with a Wear OS module.
+Android: Flutter and native Kotlin apps, including apps with a Wear OS module.
+iOS: Flutter apps.
 
 ```bash
-mkit deploy          # bump, build, upload to Play, publish, notify, push
+mkit deploy          # bump, build, upload to every store the app uses, notify, push
+mkit promote         # move a build on: the next Play track, App Store review
 mkit run -p          # build and install on the phone
 mkit status          # what every track holds right now
 mkit crashes         # what is breaking in production
@@ -21,17 +24,19 @@ mkit crashes         # what is breaking in production
 A release is one command. `mkit deploy` bumps the version, commits it, builds
 the bundle, uploads it with its mapping file and release notes, stages it on a
 track, writes the update document, sends a message, and pushes — and if
-anything fails before Play accepts the build, the version bump undoes itself so
-the repo never claims a release that did not happen.
+anything fails before a store accepts the build, the version bump undoes itself
+so the repo never claims a release that did not happen. An app on both stores
+goes to both in the one command; if one cannot run, the other still ships and
+mkit says what was skipped and why.
 
 ## Why it exists
 
-Shipping an Android app means a dozen small jobs that live in different places:
-a Gradle command, the Play Console, the Firebase console, a screenshot folder
-somebody renamed, a changelog nobody updated. Each is easy; together they are a
+Shipping a mobile app means a dozen small jobs that live in different places:
+a build command, the Play Console, App Store Connect, the Firebase console, a
+screenshot folder somebody renamed, a changelog nobody updated. Each is easy; together they are a
 release day. mkit puts them behind one tool, with the app's settings in one
 file, so the same release happens the same way every time — and so an AI agent
-can run the safe parts without being handed your Play Console password.
+can run the safe parts without being handed your store passwords.
 
 It was built to ship a small studio's apps and has been doing that for a while.
 It is opinionated where opinions save time and configurable where apps really
@@ -76,11 +81,14 @@ package = "com.example.app"
 
 [store]                      # store listing, art and data safety in the repo
 listing_dir = "store/listing"
+
+[appstore]                   # switches the App Store on, beside or instead of [play]
 ```
 
 Credentials never live in that file. A Google Play service account goes in
-`.env` (per app) or `~/.mkit/.env` (shared); `mkit doctor` names the exact key
-when one is missing, and never prints a secret. Every setting is documented in
+`.env` (per app) or `~/.mkit/.env` (shared), and an App Store Connect team API
+key in `~/.mkit/.env`; `mkit doctor` names the exact key when one is missing, and
+never prints a secret. Every setting is documented in
 [docs/config.md](https://github.com/almasumdev/mkit-cli/blob/main/docs/config.md).
 
 ## What it does
@@ -88,7 +96,7 @@ when one is missing, and never prints a secret. Every setting is documented in
 | | |
 |---|---|
 | **Develop** | `run`, `devices`, `logs`, `emu`, `studio`, `gradle`, `version`, `bump` |
-| **Release** | `deploy`, `status`, `promote`, `rollout`, `share` |
+| **Release** | `deploy`, `status`, `promote`, `rollout`, `share`, `testflight` |
 | **Store** | `listing`, `whatsnew`, `datasafety`, `testers`, `art` |
 | **Money** | `products`, `prices` |
 | **Insight** | `stats`, `vitals`, `crashes`, `reviews`, `aso` |
@@ -101,9 +109,26 @@ Commands are classed by what they can change — `read`, `plan`, `write`,
 `publish` — and anything in the `publish` class refuses to run without an
 explicit confirmation naming the package.
 
-Some things have no API and must be done in the Play Console. `mkit manual`
-lists them, so you know what is left rather than discovering it at release
-time.
+Some things have no API and must be done in the Play Console or App Store
+Connect. `mkit manual` lists them, so you know what is left rather than
+discovering it at release time.
+
+## iOS
+
+For Flutter apps, `[appstore]` adds the App Store beside Play or on its own:
+
+- `mkit deploy` builds the IPA and uploads it to TestFlight, with your what's new
+  files as What to Test. `--platform ios` or `--platform android` narrows a call
+  to one store, and `--dry-run` has Apple validate the IPA without uploading it.
+- `mkit promote --platform ios` sends the newest processed build to App Store
+  review, writing What's New from what its testers were told.
+- `mkit status`, `mkit reviews list` and `mkit reviews reply` cover both stores.
+- `mkit run -i` runs the app on an iPhone or a booted simulator.
+
+Building and uploading needs macOS with Xcode. Everywhere else, an app on both
+stores ships Android and skips iOS with a warning. The Play-side store commands
+(`listing`, `datasafety`, `products`, `stats`, `vitals`) have no App Store
+counterpart yet; `mkit manual` lists what to do in App Store Connect instead.
 
 ## Guides
 
@@ -141,7 +166,7 @@ and what an agent must never do.
 | | |
 |---|---|
 | [docs/commands.md](https://github.com/almasumdev/mkit-cli/blob/main/docs/commands.md) | every command and flag |
-| [docs/config.md](https://github.com/almasumdev/mkit-cli/blob/main/docs/config.md) | `mkit.toml`, the store and keyword files, credentials |
+| [docs/config.md](https://github.com/almasumdev/mkit-cli/blob/main/docs/config.md) | `mkit.toml`, the App Store settings, the store and keyword files, credentials |
 | [docs/about-screen.md](https://github.com/almasumdev/mkit-cli/blob/main/docs/about-screen.md) | the About screen: its parts, words, marks and behaviour (`mkit guide about`) |
 | [docs/in-app-review.md](https://github.com/almasumdev/mkit-cli/blob/main/docs/in-app-review.md) | asking for a rating: when, where, and the rules Play enforces (`mkit guide review`) |
 | [docs/aso.md](https://github.com/almasumdev/mkit-cli/blob/main/docs/aso.md) | being found on Play: the indexed fields, winnable keywords, the title |
@@ -157,15 +182,15 @@ and what an agent must never do.
 
 ## Status and scope
 
-Developed on Windows against real apps on Google Play; the code paths for
-macOS and Linux exist but are less travelled, and there is no CI yet. The test
-suite runs against a fake Play service — nothing in the tests touches a real
-account.
+Developed on Windows and macOS against real apps; Linux is less travelled. iOS
+is the newer half, so expect it to have seen fewer releases than Android. The
+test suite runs on all three systems against fake Play and App Store Connect
+services — nothing in the tests touches a real account.
 
-It does not: create an app in the Play Console, answer content rating or target
-audience questionnaires, manage tester email lists (the API only takes Google
-Groups), or publish for you when managed publishing is on. `mkit manual` is the
-full list.
+It does not: create an app in the Play Console or App Store Connect, answer
+content rating, target audience or App Privacy questionnaires, manage tester
+email lists on Play (the API only takes Google Groups), or publish for you when
+managed publishing is on. `mkit manual` is the full list.
 
 Issues and pull requests are welcome. If you use it for your own apps, I would
 like to hear what broke.

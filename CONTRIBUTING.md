@@ -1,7 +1,7 @@
 # Contributing
 
 Issues and pull requests are welcome. mkit drives real releases to the Play
-Store, so the bar is less about style than about never surprising someone on
+Store and the App Store, so the bar is less about style than about never surprising someone on
 release day.
 
 ## Getting set up
@@ -10,16 +10,20 @@ release day.
 git clone https://github.com/almasumdev/mkit-cli
 cd mkit-cli
 uv sync                 # or: pip install -e ".[dev]"
-uv run pytest           # the whole suite, against a fake Play service
+uv run pytest           # the whole suite, against fake store services
 ```
 
-Nothing in the tests touches a real Google account. Play is faked by
-`tests/fakeplay.py`, and it stays that way: a test that could publish is not a
+Nothing in the tests touches a real Google or Apple account. Play is faked by
+`tests/fakeplay.py` and App Store Connect by `tests/fakeasc.py`, and it stays
+that way: a test that could publish is not a
 test.
 
 ## The checklist for a change
 
-1. Make the change. Keep anything app-specific out of the code.
+1. Make the change. Keep anything app-specific out of the code. Do what can be
+   done: when one part of a command cannot run (a store, a step), the rest still
+   goes ahead and that part is skipped with its reason (exit 7). Only `--strict`,
+   or a run left with nothing it can do, fails.
 2. Add or update tests in `tests/`.
 3. `uv run python scripts/gen_docs.py` if a command, flag or summary changed —
    `docs/commands.md` is generated from the command registry, and
@@ -33,7 +37,7 @@ test.
 - **A command that changes what users, testers or Play review see is
   `risk='publish'`** and calls `safety.confirm` before changing anything.
   `tests/test_docs.py` pins the list, so adding one is a deliberate act.
-- **Nothing publishes in a test.** Use `tests/fakeplay.py` or `--dry-run`.
+- **Nothing publishes in a test.** Use the fakes or `--dry-run`.
 - **Secrets never reach output.** Read them through `secrets.Secrets`, which
   registers each one for masking.
 - **JSON output and exit codes are a contract.** Agents and scripts branch on

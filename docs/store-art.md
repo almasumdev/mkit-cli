@@ -117,17 +117,51 @@ big phones, and pills and pictures the app places itself.
   phone cropped at the bottom of the page. A `sub` is optional; leave it out
   for the plain look.
 - The hero: two or three phones fanned on the left (`shots`), the mascot, the
-  name, the title and the chips on the right.
+  name, the title and the chips on the right. `shots = []` leaves the left
+  side to the app's own scene: a `[[slide.art]]` picture of people holding
+  the phone, say. `photo = "store/art/<file>"` lays a photo over the
+  ground, tinted a little in its colour (`photo_tint`, default 0.12) and
+  fading into it on the right, where the copy stands (`photo_fade = [start,
+  solid]`, percent across, default [36, 60]). `photo_screen = "<shot>"` puts
+  that capture on the phone in the photo, where the photo shows a plain green
+  screen (#00FF00): mkit fits it, adds the glass and takes the green off the
+  edges on every build, so a new capture reaches the photo by itself. With
+  `shots = []` that is the person-holding-the-app hero. The photo is never
+  mirrored (it would show the app backwards); on right-to-left pages the copy
+  stays on the plain side. The feature graphic takes the same `photo`,
+  `photo_screen`, `photo_fade` and `photo_tint` under `[feature]` (with
+  `shots = []`, the copy goes right).
+
+  A photo for it, from an image generator: a person waist up, holding the
+  phone to the camera nearly flat, in the left third, the screen a solid even
+  #00FF00 with no glare, fingers on the edges only, the right half calm for
+  the copy, 16:9 at 1920x1080 or larger (larger keeps the app sharp), no text
+  or logos.
 - The feature graphic: the mascot, the name and the title on the left, two
   phones on the right (`[feature] shots = [back, front]`, or one `shot`).
 - `dark = true` slides stand on the dark ground (`[theme.dark]`).
 - `notify = true` puts the notification card (captions `notify`, the mascot on
   an accent tile) over the phone at `notify_y` (page pixels, default 600).
 - `decoration` does nothing in pop; it has its own ground.
+- `mascot_size` (em of the name, optional): for a wordmark logo beside the
+  name. The logo is sized to the name and sits on its baseline; set it so the
+  logo's letters stand as tall as the name's capitals, e.g. Roboto's 0.711 cap
+  height over the share of the logo's height its letters fill.
+- `ornament` picks what the ground draws: `sprigs` (leaves, the default),
+  `contour` (topographic rings rising from the ground's corners, for an app
+  whose own backdrop is a contour map),
+  `waves` (a signal broadcasting from the ground's spots), `radar` (rings
+  spreading from behind the phones, with found-device dots), `signals` (a
+  faint all-over pattern of small broadcast marks), `scatter` (soft glass
+  shapes) or `none`. The last four are for apps whose look is not leaves:
+  radio, Bluetooth, beacons, scanners.
 
 Pills and pictures are placed in page pixels (left, top), so the app decides
 exactly where they go. Right-to-left pages mirror them: the distance from the
 left becomes the distance from the right, and the tilt turns the other way.
+Pills that point at a spot on a capture should stay on it, since the capture
+itself is never mirrored: set `mirror_pills = false` at the top of `art.toml`,
+or `mirror = false` on one pill or picture (`mirror = true` turns it back on).
 
 ```toml
 [[slide]]

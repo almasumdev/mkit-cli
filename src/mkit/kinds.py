@@ -16,6 +16,7 @@ would go back out rewritten in the bump commit.)
 """
 import json
 import re
+import shutil
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -275,6 +276,26 @@ class Kind:
         task = f':{self.module}:connectedDebugAndroidTest'
         return proc.interactive([gradlew(self.android_dir), task], cwd=self.android_dir, env=env)
 
+    # ---------------------------------------------------------------- iOS
+
+    @property
+    def ios_dir(self):
+        """The Xcode project folder, or None for a kind that has no iOS app."""
+        return None
+
+    def ios_bundle_id(self):
+        return self.project.get('appstore.bundle_id') or self.project.package
+
+    def require_ios(self):
+        if self.ios_dir is None:
+            raise UsageError(f'[appstore] needs an app with an iOS project; kind "{self.name}" has none',
+                             hint='iOS releases work for Flutter apps (kind = "flutter").',
+                             code='NO_IOS')
+        if not self.ios_dir.is_dir():
+            raise MkitError(f'{self.ios_dir} not found', code='NO_IOS',
+                            hint='Add the iOS app with `flutter create --platforms ios .`.')
+        return self.ios_dir
+
 
 class Flutter(Kind):
     name = 'flutter'
@@ -311,6 +332,120 @@ class Flutter(Kind):
             return code
         return proc.interactive([flutter, 'test', 'integration_test', '-d', device],
                                 cwd=self.root, env=env)
+
+    # ---------------------------------------------------------------- iOS
+    #
+    # The pubspec version is the iOS version too: Info.plist reads it through
+    # $(FLUTTER_BUILD_NAME) and $(FLUTTER_BUILD_NUMBER), so one bump moves both
+    # stores and a build number is never reused on either.
+
+    @property
+    def ios_dir(self):
+        return self.root / 'ios'
+
+    def _pbxproj(self):
+        path = self.ios_dir / 'Runner.xcodeproj' / 'project.pbxproj'
+        return path.read_text(encoding='utf-8', errors='replace') if path.is_file() else ''
+
+    def ios_bundle_id(self):
+        """[appstore] bundle_id, else the Runner target's bundle id in Xcode,
+        else the Android package."""
+        configured = self.project.get('appstore.bundle_id')
+        if configured:
+            return configured
+        found = [m for m in re.findall(r'PRODUCT_BUNDLE_IDENTIFIER = "?([\w.\-]+)"?;', self._pbxproj())
+                 if not m.endswith('Tests')]
+        return found[0] if found else self.project.package
+
+    def ios_team(self):
+        """[appstore] team_id, else the development team the Xcode project signs with."""
+        configured = self.project.get('appstore.team_id')
+        if configured:
+            return configured
+        found = re.search(r'DEVELOPMENT_TEAM = "?(\w+)"?;', self._pbxproj())
+        return found.group(1) if found else None
+
+    def info_plist(self):
+        import plistlib
+        path = self.ios_dir / 'Runner' / 'Info.plist'
+        try:
+            with open(path, 'rb') as f:
+                return plistlib.load(f)
+        except (OSError, ValueError, plistlib.InvalidFileException):
+            return {}
+
+    def declares_encryption(self):
+        """Whether Info.plist answers export compliance. Without it every
+        TestFlight build waits at "Missing Compliance" until someone answers by hand."""
+        return 'ITSAppUsesNonExemptEncryption' in self.info_plist()
+
+    @property
+    def ipa_dir(self):
+        return self.root / 'build' / 'ios' / 'ipa'
+
+    def export_options(self):
+        """The export options plist: [appstore] export_options if the app keeps
+        its own, else one for automatic signing, the way Xcode archives."""
+        import plistlib
+        custom = self.project.get('appstore.export_options')
+        if custom:
+            path = self.root / custom
+            if not path.is_file():
+                raise MkitError(f'[appstore] export_options: {path} not found', code='BAD_CONFIG')
+            return path
+        options = {'method': 'app-store-connect', 'signingStyle': 'automatic',
+                   'uploadSymbols': True, 'destination': 'export'}
+        team = self.ios_team()
+        if team:
+            options['teamID'] = team
+        path = self.root / 'build' / 'ios' / 'mkit-ExportOptions.plist'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, 'wb') as f:
+            plistlib.dump(options, f)
+        return path
+
+    def last_ipa(self):
+        found = sorted(self.ipa_dir.glob('*.ipa'), key=lambda p: p.stat().st_mtime) \
+            if self.ipa_dir.is_dir() else []
+        return found[-1] if found else None
+
+    @property
+    def archive_path(self):
+        return self.root / 'build' / 'ios' / 'archive' / 'Runner.xcarchive'
+
+    def build_ipa(self, env):
+        """Archive and export the release IPA. Returns the IPA, or None when
+        the archive was made but flutter could not export it (it signs only
+        with this Mac's keychain and Xcode accounts, and exits 0 when that
+        fails); the caller then exports with the App Store Connect key.
+
+        The last IPA and archive go first, so a failed build can never leave
+        last week's binary to be exported or uploaded."""
+        self.require_ios()
+        for old in self.ipa_dir.glob('*.ipa') if self.ipa_dir.is_dir() else ():
+            old.unlink()
+        shutil.rmtree(self.archive_path, ignore_errors=True)
+        options = self.export_options()
+        proc.stream([tool('flutter'), 'build', 'ipa', '--release', f'--export-options-plist={options}'],
+                    'flutter build ipa', cwd=self.root, env=env)
+        ipa = self.last_ipa()
+        if ipa:
+            return ipa
+        if not self.archive_path.is_dir():
+            raise MkitError(f'flutter build ipa made no archive at {self.archive_path}', code='NO_ARCHIVE')
+        return None
+
+    def build_ios_app(self, env, simulator):
+        """A Runner.app to install directly: for a simulator (debug) or a
+        phone (release, which launches without a debugger attached)."""
+        self.require_ios()
+        flags = ['--simulator', '--debug'] if simulator else ['--release']
+        proc.stream([tool('flutter'), 'build', 'ios', *flags], 'flutter build ios ' + ' '.join(flags),
+                    cwd=self.root, env=env)
+        app = self.root / 'build' / 'ios' / ('iphonesimulator' if simulator else 'iphoneos') / 'Runner.app'
+        if not app.is_dir():
+            raise MkitError(f'{app} was not built', code='NO_APP_BUNDLE')
+        return app
 
 
 class Android(Kind):

@@ -1,7 +1,8 @@
 """Credentials, from two .env files, never from the repo tree.
 
-    ~/.mkit/.env        shared by every app: the Play service account (one
-                        developer account), Telegram, the reports bucket
+    ~/.mkit/.env        shared by every app: the Play service account and the
+                        App Store Connect key (one developer account each),
+                        Telegram, the reports bucket
     <project>/.env      this app only: its Firebase service account, overrides
 
 The shell environment wins over both, then the project file, then the user
@@ -28,6 +29,7 @@ from .errors import CredentialMissing
 # name -> what it is for; doctor and error hints use the description.
 KNOWN = {
     'PLAY_SERVICE_ACCOUNT': 'Google Play Android Publisher service account (JSON)',
+    'APP_STORE_CONNECT': 'App Store Connect API key, JSON {"key_id", "issuer_id", "private_key"}',
     'FIREBASE_SERVICE_ACCOUNT': "Firebase/Google Cloud service account for this app's project (JSON)",
     'TELEGRAM': 'Telegram bot, JSON {"bot_token": "...", "chat_id": "..."}',
 }

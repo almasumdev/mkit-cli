@@ -12,8 +12,9 @@ Release and publish commands:
 
 | Command | Changes |
 |---|---|
-| `deploy` (including `deploy --dry-run`) | builds, bumps and commits the version, uploads to Play |
-| `promote`, `rollout` | what users on a track get |
+| `deploy` (including `deploy --dry-run`) | builds, bumps and commits the version, uploads to Play and TestFlight |
+| `promote`, `rollout` | what users on a track get; `promote` also sends an iOS build to App Store review |
+| `testflight upload`, `testflight notes` | a build and its notes handed to TestFlight testers |
 | `listing apply`, `datasafety apply`, `testers set` | the store listing and testing setup |
 | `products apply` | in-app products and prices |
 | `rules`, `config set`, `remoteconfig apply`, `remoteconfig rollback` | the live Firebase project |
@@ -21,7 +22,8 @@ Release and publish commands:
 | `bump`, `share` | the app's version commit; a build handed to testers |
 
 `deploy --dry-run` is on the list because it bumps and builds, uploads a
-full bundle to Play and takes minutes; it is still release work.
+full bundle to Play, has App Store Connect validate the IPA and takes
+minutes; it is still release work.
 
 When the user does ask:
 
@@ -40,10 +42,14 @@ Everything else, when it helps the task: `doctor`, `status`, `version`,
 `products plan`, `remoteconfig plan`, `whatsnew check`, `datasafety check`,
 `stats`, `vitals`, `crashes`, `reviews list`, `aso rank`, `aso score`,
 `config show`, `testers show`, `products list`, `prices convert`,
-`firebase sha`, `remoteconfig versions`.
+`firebase sha`, `remoteconfig versions`, `testflight builds`.
 
-`run` builds and installs on a device: only when the user wants the app on a
-device, and only on the device they mean.
+`run` builds and installs on a device (Android, or an iPhone or simulator
+with `-i`): only when the user wants the app on a device, and only on the
+device they mean.
+
+With both `[play]` and `[appstore]`, `deploy`, `promote` and `reviews reply`
+reach both stores unless `--platform` names one: say which stores in step 1.
 
 `studio` opens a window on the user's screen: only when they ask for it.
 
@@ -53,8 +59,8 @@ device, and only on the device they mean.
   features, and a JSON Schema of its input.
 - `mkit schema <command> --json`: one command in detail.
 - `mkit doctor --json`: which features this app uses and what is broken.
-- `mkit manual`: what only Play Console can do. Tell the user; don't look for
-  a workaround.
+- `mkit manual`: what only Play Console or App Store Connect can do. Tell the
+  user; don't look for a workaround.
 - Reference: `docs/commands.md`, `docs/config.md`.
 
 ## Output contract

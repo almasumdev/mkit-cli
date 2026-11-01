@@ -133,6 +133,7 @@ class FakeMonetization:
         self.refuse_active_offer_edits = refuse_active_offer_edits
         # Regions Play says are not billable at the request's regions version.
         self.unbillable = set()
+        self.convert = dict(self.CONVERT)
         self.calls = []
 
     def onetimeproducts(self):
@@ -141,6 +142,24 @@ class FakeMonetization:
     def subscriptions(self):
         return _Subscriptions(self)
 
+    # Play's own conversion of a USD price: (currency, rate) per region it sells in.
+    CONVERT = {'US': ('USD', 1), 'IN': ('INR', 90)}
+    # The regions version Play's converter answers at.
+    region_version = '2022/02'
+
+    def convertRegionPrices(self, packageName, body):
+        usd = int(body['price']['units']) + body['price'].get('nanos', 0) / 1e9
+
+        def go():
+            out = {}
+            for region, (currency, rate) in self.convert.items():
+                amount = round(usd * rate, 2)
+                units = int(amount)
+                out[region] = {'regionCode': region, 'price': {
+                    'currencyCode': currency, 'units': str(units), 'nanos': int(round((amount - units) * 1e9))}}
+            return {'convertedRegionPrices': out, 'regionVersion': {'version': self.region_version}}
+        return _Req(go)
+
 
 class _Subscriptions:
     def __init__(self, m):
@@ -148,6 +167,41 @@ class _Subscriptions:
 
     def list(self, packageName, pageToken=None):
         return _Req(lambda: {'subscriptions': list(copy.deepcopy(self.m.subs).values())})
+
+    def _store(self, productId, body, old):
+        # Base plans are DRAFT until activated, as on Play.
+        states = {b['basePlanId']: b.get('state', 'DRAFT') for b in (old or {}).get('basePlans', [])}
+        new = copy.deepcopy(body)
+        for b in new.get('basePlans', []):
+            b['state'] = states.get(b['basePlanId'], 'DRAFT')
+        self.m.subs[productId] = new
+        return copy.deepcopy(new)
+
+    def create(self, packageName, productId, body, regionsVersion_version=None):
+        def go():
+            self.m.calls.append(('subscription.create', productId))
+            return self._store(productId, body, None)
+        return _Req(go)
+
+    def patch(self, packageName, productId, body, updateMask='', regionsVersion_version=None):
+        def go():
+            self.m.calls.append(('subscription.patch', productId))
+            return self._store(productId, body, self.m.subs[productId])
+        return _Req(go)
+
+    def basePlans(self):
+        m = self.m
+
+        class BasePlans:
+            def activate(self, packageName, productId, basePlanId, body):
+                def go():
+                    m.calls.append(('plan.activate', productId, basePlanId))
+                    for b in m.subs[productId]['basePlans']:
+                        if b['basePlanId'] == basePlanId:
+                            b['state'] = 'ACTIVE'
+                    return {}
+                return _Req(go)
+        return BasePlans()
 
 
 class _Products:

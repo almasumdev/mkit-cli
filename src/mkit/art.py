@@ -50,7 +50,7 @@ LAYOUTS = ('classic', 'pop')
 
 # What the pop ground grows behind the phones (art.toml `ornament`), and how the title's [word]
 # is marked (`underline_style`). The defaults are the pop look as it first shipped.
-ORNAMENTS = ('sprigs', 'scatter', 'none')
+ORNAMENTS = ('sprigs', 'contour', 'waves', 'radar', 'signals', 'scatter', 'none')
 
 # `scatter`: soft glass shapes over the whole ground, as an app might draw behind its own screens.
 # (x, y) as fractions of the page, width as a fraction of its shorter side, tilt in degrees, and
@@ -100,12 +100,14 @@ POP_THEME = {
              'title_shadow': 'none'},
 }
 
+INDIC = ['hi', 'bn', 'mr', 'ne', 'ta', 'te', 'kn', 'ml', 'gu', 'pa', 'si']
+
 # The app's font draws Latin; other scripts fall back, glyph by glyph, to the
 # system font closest to it (Windows names; art.toml [script_fonts] overrides).
 SCRIPT_FONTS = {
     **dict.fromkeys(['be', 'bg', 'ru', 'sr', 'uk', 'el', 'kk', 'mk', 'mn'], 'Bahnschrift'),
     **dict.fromkeys(['ar', 'fa', 'ur', 'he', 'iw', 'ka', 'hy'], 'Segoe UI'),
-    **dict.fromkeys(['hi', 'bn', 'mr', 'ne', 'ta', 'te', 'kn', 'ml', 'gu', 'pa', 'si'], 'Nirmala UI'),
+    **dict.fromkeys(INDIC, 'Nirmala UI'),
     'th': 'Leelawadee UI', 'lo': 'Leelawadee UI', 'km': 'Leelawadee UI',
     'ja': 'Yu Gothic UI', 'ko': 'Malgun Gothic',
     'zh-CN': 'Microsoft YaHei UI', 'zh-TW': 'Microsoft JhengHei UI', 'zh-HK': 'Microsoft JhengHei UI',
@@ -113,8 +115,10 @@ SCRIPT_FONTS = {
 RTL = {'ar', 'fa', 'ur', 'he', 'iw'}
 
 # What a script needs beyond its font: Korean breaks only between words;
-# Arabic's tall letters and marks need more room between lines.
+# Arabic's tall letters and marks, and the vowel signs Indic scripts stack
+# above and below, need more room between lines.
 LANG_CSS = {
+    **dict.fromkeys(INDIC, 'html[lang] h1{line-height:1.22}html[lang] p{line-height:1.4}'),
     'ko': 'body{word-break:keep-all}',
     'ar': 'html[lang] h1{line-height:1.3}html[lang] p{line-height:1.45}',
     'fa': 'html[lang] h1{line-height:1.3}html[lang] p{line-height:1.45}',
@@ -159,6 +163,18 @@ class Design:
         self.font = self.data.get('font', 'Barlow')
         self.font_dir = self._path(self.data.get('font_dir'))
         self.mascot = self._path(self.data.get('mascot'))
+        # A wordmark next to the name: its height in the name's em, set so its
+        # letters stand as tall as the name's capitals, on the same baseline.
+        size = self.data.get('mascot_size')
+        if size is not None and not (isinstance(size, (int, float)) and .2 <= size <= 3):
+            raise UsageError(f'{file}: mascot_size is a number of em between 0.2 and 3, not {size!r}',
+                             code='BAD_ART')
+        self.mascot_size = size
+        # Whether right-to-left pages mirror pills and pictures; off when they
+        # point at spots on a capture, which is never mirrored.
+        self.mirror_pills = self.data.get('mirror_pills', True)
+        if not isinstance(self.mirror_pills, bool):
+            raise UsageError(f'{file}: mirror_pills is true or false, not {self.mirror_pills!r}', code='BAD_ART')
         self.script_fonts = {**SCRIPT_FONTS, **(self.data.get('script_fonts') or {})}
 
     @staticmethod
@@ -294,6 +310,66 @@ def clean_bar(im, height, sample, font_file=None):
     return '#%02X%02X%02X' % ink
 
 
+def key_screen(photo_path, screen_path, out_path, cover=None):
+    """Puts a capture on the phone in a photo, where the photo shows a plain
+    green screen (#00FF00, as an image generator or a green-screen shoot makes
+    it). The capture fills the green box's height, centred across; it is
+    softened a touch to sit in the photo's light, with a faint glass sheen and
+    a dark edge where the glass meets the frame, and the green cast is taken
+    off the frame and fingers around it. Fingers over the screen stay, since
+    only green pixels are replaced. With [cover] (the page's width and
+    height), the photo is first scaled to just cover the page, so the app is
+    drawn at the size it is shown rather than enlarged after."""
+    from PIL import ImageChops, ImageEnhance, ImageFilter
+    photo = Image.open(photo_path).convert('RGB')
+    if cover:
+        k = max(cover[0] / photo.width, cover[1] / photo.height)
+        photo = photo.resize((round(photo.width * k), round(photo.height * k)), Image.LANCZOS)
+    r, g, b = photo.split()
+    green = ImageChops.multiply(
+        ImageChops.multiply(g.point(lambda v: 255 if v > 120 else 0),
+                            ImageChops.subtract(g, r).point(lambda v: 255 if v > 45 else 0)),
+        ImageChops.subtract(g, b).point(lambda v: 255 if v > 45 else 0))
+    box = green.getbbox()
+    if not box:
+        raise UsageError(f'{Path(photo_path).name}: no green screen to put the app on', code='BAD_ART')
+    x0, y0, x1, y1 = box
+    bw, bh = x1 - x0, y1 - y0
+    shot = Image.open(screen_path).convert('RGB')
+    width = max(bw, round(shot.width * bh / shot.height))
+    shot = shot.resize((width, bh), Image.LANCZOS)
+    left = (width - bw) // 2
+    shot = shot.crop((left, 0, left + bw, bh))
+    shot = ImageEnhance.Sharpness(ImageEnhance.Contrast(shot).enhance(.93)).enhance(1.2)
+    # Glass: a white sheen from the top left, dark within a few pixels of the edge.
+    sheen = Image.new('L', (bw, bh))
+    edge = Image.new('L', (bw, bh))
+    sp, ep = sheen.load(), edge.load()
+    for y in range(bh):
+        for x in range(bw):
+            sp[x, y] = round(max(0.0, 1 - (x / bw * .8 + y / bh * 1.4)) * .07 * 255)
+            d = min(x, bw - 1 - x, y, bh - 1 - y)
+            ep[x, y] = round(max(0.0, 1 - d / 5) * .35 * 255)
+    shot = Image.composite(Image.new('RGB', (bw, bh), 'white'), shot, sheen)
+    shot = Image.composite(Image.new('RGB', (bw, bh), 'black'), shot, edge)
+    layer = photo.copy()
+    layer.paste(shot, (x0, y0))
+    mask = green.filter(ImageFilter.MaxFilter(3)).filter(ImageFilter.GaussianBlur(.7))
+    out = Image.composite(layer, photo, mask)
+    # The green cast on the frame and fingers just around the screen.
+    ring = green.filter(ImageFilter.MaxFilter(17))
+    px, rp, mp = out.load(), ring.load(), mask.load()
+    pad = 12
+    for y in range(max(0, y0 - pad), min(out.height, y1 + pad)):
+        for x in range(max(0, x0 - pad), min(out.width, x1 + pad)):
+            if rp[x, y] and mp[x, y] <= 200:
+                cr, cg, cb = px[x, y]
+                if cg > max(cr, cb) + 12:
+                    px[x, y] = (cr, max(cr, cb) + 4, cb)
+    out.save(out_path)
+    return out_path
+
+
 # ---------------------------------------------------------------- caption rules
 
 def lint(words, reference, slides):
@@ -366,7 +442,72 @@ def ornament(kind, x, y, angle, length, seed, colour):
     if kind == 'sprigs':
         return sprig(x, y, angle, length, seed, colour, .10, count=7, curl_by=.2, start=.16,
                      span=.76, shrink=.35, pulse=1.3, stem=1, width=6)
+    if kind == 'waves':
+        return waves(x, y, angle, length * 1.7, colour)
     return ''
+
+
+def signals(w, h, colour, step=150, seed=5):
+    """The `signals` ornament: a faint all-over pattern of small broadcast
+    marks (a dot and two arcs, each turned its own way) between dots."""
+    rnd = random.Random(seed)
+    out = []
+    for row, y in enumerate(range(step // 2, h + step, step)):
+        for col, x in enumerate(range(step // 2 if row % 2 else step, w + step, step)):
+            if (row + col) % 2:
+                out.append(f'<circle cx="{x}" cy="{y}" r="4" fill="{colour}" fill-opacity=".14"/>')
+                continue
+            a = rnd.uniform(-math.pi, math.pi)
+            parts = [f'<circle cx="0" cy="0" r="6" fill="{colour}" fill-opacity=".20"/>']
+            for k, r in enumerate((20, 34)):
+                x0, y0 = r * math.cos(-.75), r * math.sin(-.75)
+                x1, y1 = r * math.cos(.75), r * math.sin(.75)
+                parts.append(f'<path d="M{x0:.1f},{y0:.1f} A{r},{r} 0 0 1 {x1:.1f},{y1:.1f}" fill="none" '
+                             f'stroke="{colour}" stroke-opacity="{.20 - .05 * k:.2f}" stroke-width="4" '
+                             f'stroke-linecap="round"/>')
+            out.append(f'<g transform="translate({x} {y}) rotate({math.degrees(a):.0f})">{"".join(parts)}</g>')
+    return ''.join(out)
+
+
+def radar(w, h, cx, cy, start, colour, seed=11):
+    """The `radar` ornament: rings spreading from where the phones stand out to
+    the page's corners, with a few found-device dots on them, for scanner and
+    proximity apps."""
+    rnd = random.Random(seed)
+    far = math.hypot(max(cx, w - cx), max(cy, h - cy))
+    step = start * .42
+    out, r, i = [], start * 1.05, 0
+    while r < far:
+        out.append(f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="{r:.1f}" fill="none" stroke="{colour}" '
+                   f'stroke-opacity="{max(.08, .30 - .03 * i):.3f}" stroke-width="4"/>')
+        for _ in range(1 if i % 2 else 2):
+            a = rnd.uniform(0, 2 * math.pi)
+            px, py = cx + r * math.cos(a), cy + r * math.sin(a)
+            if 0 < px < w and 0 < py < h:
+                out.append(f'<circle cx="{px:.1f}" cy="{py:.1f}" r="{9 + 4 * (i % 3)}" fill="{colour}" '
+                           f'fill-opacity=".22"/><circle cx="{px:.1f}" cy="{py:.1f}" r="{22 + 6 * (i % 3)}" '
+                           f'fill="none" stroke="{colour}" stroke-opacity=".12" stroke-width="2"/>')
+        r += step * (1 + i * .18)
+        i += 1
+    return ''.join(out)
+
+
+def waves(x, y, angle, length, colour, rings=4, spread=.70):
+    """The `waves` ornament: a signal broadcasting from (x, y) toward [angle],
+    a source dot and arcs that widen and fade, for apps about radio, Bluetooth,
+    beacons or anything that sends."""
+    dx, dy = math.cos(angle), math.sin(angle)
+    cx, cy = x + dx * length * .08, y + dy * length * .08
+    out = [f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="{length * .035:.1f}" fill="{colour}" fill-opacity=".24"/>']
+    for i in range(rings):
+        r = length * (.22 + .73 * i / max(rings - 1, 1))
+        a0, a1 = angle - spread, angle + spread
+        x0, y0 = cx + r * math.cos(a0), cy + r * math.sin(a0)
+        x1, y1 = cx + r * math.cos(a1), cy + r * math.sin(a1)
+        out.append(f'<path d="M{x0:.1f},{y0:.1f} A{r:.1f},{r:.1f} 0 0 1 {x1:.1f},{y1:.1f}" fill="none" '
+                   f'stroke="{colour}" stroke-opacity="{.30 - .045 * i:.2f}" stroke-width="{9 - i}" '
+                   f'stroke-linecap="round"/>')
+    return ''.join(out)
 
 
 def scatter(w, h, colour, rtl=False):
@@ -634,9 +775,11 @@ UNDERLINE_SVG = {
 # Where the pop pages put their phones: (left, top, width, tilt, z) for 1, 2
 # or 3 captures, and the halo (x, y, radius) and sprigs (x, y, angle, length,
 # seed) of the ground. All left-to-right; right-to-left pages mirror them.
-POP_HERO_PHONES = {2: [(150, 260, 390, -9, 1), (470, 150, 450, 5, 2)],
+# No phones: the app places its own scene ([[slide.art]]), such as people
+# holding the phone, where the phones would stand.
+POP_HERO_PHONES = {0: [], 2: [(150, 260, 390, -9, 1), (470, 150, 450, 5, 2)],
                    3: [(90, 300, 360, -10, 1), (310, 150, 440, 0, 2), (580, 300, 360, 10, 1)]}
-POP_FEATURE_PHONES = {1: [(700, 50, 250, 6, 2)],
+POP_FEATURE_PHONES = {0: [], 1: [(700, 50, 250, 6, 2)],
                       2: [(560, 90, 220, -8, 1), (740, 50, 240, 6, 2)]}
 POP_GROUND = {
     'portrait': ((540, 1150, 560), [(1080, 520, 160, 300, 3), (0, 1920, -50, 360, 5)]),
@@ -818,6 +961,15 @@ class Pages:
                 'background:radial-gradient({},transparent {}%);opacity:{}"></div>')
         if self.d.ornament == 'scatter':
             leaves = scatter(w, h, g, self.rtl)
+        elif self.d.ornament == 'radar':
+            leaves = radar(w, h, hx, hy, hr, g)
+        elif self.d.ornament == 'signals':
+            leaves = signals(w, h, g)
+        elif self.d.ornament == 'contour':
+            # Topographic rings rising from the ground's spots, the way an app
+            # whose own backdrop is a contour map draws it.
+            leaves = ''.join(contour(x, y, ln * .26, 7, seed, g, .17, step=ln * .13)
+                             for x, y, _, ln, seed in sprigs)
         else:
             leaves = ''.join(ornament(self.d.ornament, x, y, math.radians(a), ln, seed, g)
                              for x, y, a, ln, seed in sprigs)
@@ -853,15 +1005,20 @@ class Pages:
 
     def pop_extras(self, place, words, where, size):
         """The app's own pictures ([[...art]]) and pills ([[...pill]]) on a
-        page, at the page pixels it gave; mirrored on right-to-left pages."""
-        _, turn = mirror(self.rtl, size[0])
-        side = 'right' if self.rtl else 'left'
+        page, at the page pixels it gave; mirrored on right-to-left pages unless
+        mirror_pills or the item's own `mirror` is false, and never on a photo
+        page, whose photo keeps its side."""
+        def placed(item):
+            flip = self.rtl and not place.get('photo') and item.get('mirror', self.d.mirror_pills)
+            return 'right' if flip else 'left', mirror(flip, size[0])[1]
         out = []
         for a in place.get('art') or []:
+            side, turn = placed(a)
             out.append(f'<img class="art" src="{self.d.asset(a["src"]).as_uri()}" alt="" style="{side}:{a["x"]}px;'
                        f'top:{a["y"]}px;height:{a["height"]}px;transform:rotate({turn(a.get("rotate", 0))}deg);'
                        f'z-index:{a.get("z", 4)}">')
         for i, p in enumerate(place.get('pill') or []):
+            side, turn = placed(p)
             if 'text' in p:
                 text, mark = str(p['text']), f'pill.{i + 1}'
             elif 'key' in p:
@@ -879,9 +1036,11 @@ class Pages:
                        f'<span class="pt">{html.escape(text)}</span></div>')
         return '\n'.join(out)
 
-    def pop_copy(self, words, left, width, size):
-        """Brand (mascot and name), title, an optional line and chips."""
-        x, _ = mirror(self.rtl, size[0])
+    def pop_copy(self, words, left, width, size, keep_side=False):
+        """Brand (mascot and name), title, an optional line and chips. On a
+        photo page it keeps its side on right-to-left pages too (`keep_side`),
+        since the photo is not mirrored."""
+        x, _ = mirror(self.rtl and not keep_side, size[0])
         mark = self.d.underline_style
         sub = f'<p class="sub" data-m="sub">{pop_rich(words["sub"], mark)}</p>' if words.get('sub') else ''
         chips = ''.join(f'<span class="chip">{html.escape(c)}</span>' for c in words.get('chips') or [])
@@ -917,22 +1076,63 @@ class Pages:
 {notify}'''
         return self.page(POP_PORTRAIT_CSS, body, PORTRAIT, pop_vals(theme), base=POP_CSS)
 
+    def pop_photo(self, place, theme, size, where):
+        """A photo (`photo`) over the ground and under everything else: tinted
+        a little in the ground's colour (`photo_tint`, 0 to 1) and fading into
+        it on the right, where the copy stands (`photo_fade`, where the fade
+        starts and where it is solid, in percent across the page). With
+        `photo_screen`, that capture is put on the phone in the photo
+        ([key_screen]), so a new capture reaches the photo on the next build.
+        Never mirrored: a photo turned round would show the app backwards."""
+        src = place.get('photo')
+        if not src:
+            return ''
+        path = self.d.asset(src)
+        if place.get('photo_screen'):
+            screen, _ = self.shots.get(place['photo_screen'])
+            path = key_screen(path, screen, self.shots.work / f'photo-{where}.png', size)
+        w, h = size
+        start, solid = place.get('photo_fade', [36, 60])
+        tint = place.get('photo_tint', .12)
+        box = f'position:absolute;left:0;top:0;width:{w}px;height:{h}px;'
+        return (f'<img src="{path.as_uri()}" alt="" style="{box}object-fit:cover">'
+                f'<div style="{box}background:{rgba(theme["bg2"], tint)}"></div>'
+                f'<div style="{box}background:linear-gradient(90deg,{rgba(theme["bg2"], 0)} {start}%,'
+                f'{rgba(theme["bg2"], .94)} {solid}%,{theme["bg3"]} 100%)"></div>')
+
     def pop_landscape(self, slide, words):
         theme = self.d.theme['dark' if slide.get('dark') else 'light']
         body = f'''{self.pop_ground('landscape', LANDSCAPE, theme)}
+{self.pop_photo(slide, theme, LANDSCAPE, slide['id'])}
 {self.pop_phones(slide['shots'], POP_HERO_PHONES, LANDSCAPE)}
 {self.pop_extras(slide, words, slide['id'], LANDSCAPE)}
-{self.pop_copy(words, 1030, 780, LANDSCAPE)}'''
-        return self.page(POP_LANDSCAPE_CSS, body, LANDSCAPE, pop_vals(theme), base=POP_CSS)
+{self.pop_copy(words, 1030, 780, LANDSCAPE, keep_side=bool(slide.get('photo')))}'''
+        return self.page(POP_LANDSCAPE_CSS + self.wordmark_css(60), body, LANDSCAPE, pop_vals(theme), base=POP_CSS)
 
     def pop_feature(self, feature, words):
         theme = self.d.theme['light']
-        shots = feature.get('shots') or [feature['shot']]
+        shots = feature['shots'] if 'shots' in feature else [feature['shot']]
+        # On a photo the person is on the left, so the copy goes right.
+        if feature.get('photo'):
+            copy = self.pop_copy(words, 530, 450, FEATURE, keep_side=True)
+        else:
+            copy = self.pop_copy(words, 60, 470, FEATURE)
         body = f'''{self.pop_ground('feature', FEATURE, theme)}
+{self.pop_photo(feature, theme, FEATURE, 'feature')}
 {self.pop_phones(shots, POP_FEATURE_PHONES, FEATURE)}
 {self.pop_extras(feature, words, 'feature', FEATURE)}
-{self.pop_copy(words, 60, 470, FEATURE)}'''
-        return self.page(POP_FEATURE_CSS, body, FEATURE, pop_vals(theme), base=POP_CSS)
+{copy}'''
+        return self.page(POP_FEATURE_CSS + self.wordmark_css(34), body, FEATURE, pop_vals(theme), base=POP_CSS)
+
+    def wordmark_css(self, name_px):
+        """With mascot_size, the brand mark is sized to the name (font [name_px])
+        and sits on its baseline, as a logo and word lockup."""
+        size = self.d.mascot_size
+        if not size:
+            return ''
+        css = f'.brand{{align-items:baseline}}.brand .mascot{{height:{size * name_px:.0f}px}}'
+        # A logo and word lockup reads left to right even on a mirrored page.
+        return css + ('.brand{direction:ltr;justify-content:flex-end}' if self.rtl else '')
 
     def all(self):
         jobs = []

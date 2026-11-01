@@ -41,8 +41,10 @@ def test_a_command_claiming_a_dry_run_reads_the_flag():
 
 def test_release_commands_are_publish_class():
     # The skill promises agents never release without being asked; that rests
-    # on every command that changes Play or Firebase being publish-class.
+    # on every command that changes Play, App Store Connect or Firebase being
+    # publish-class.
     for name in ('deploy', 'promote', 'rollout', 'rules', 'config set', 'listing apply',
                  'datasafety apply', 'products apply', 'remoteconfig apply',
-                 'remoteconfig rollback', 'reviews reply', 'testers set'):
+                 'remoteconfig rollback', 'reviews reply', 'testers set',
+                 'testflight upload', 'testflight notes'):
         assert REGISTRY[name].risk == 'publish', name

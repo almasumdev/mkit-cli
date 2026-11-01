@@ -361,6 +361,41 @@ def test_pop_scatter_ground_and_a_coloured_word(tmp_path):
     assert '<span class="u u-colour">whole family</span>' in home and '.u.u-colour{color:#123456}' in home
 
 
+def test_pop_waves_ground(tmp_path):
+    p = _pop(tmp_path)
+    toml = p.root / 'store' / 'art' / 'art.toml'
+    toml.write_text(POP_TOML.replace('layout = "pop"', 'layout = "pop"\nornament = "waves"', 1), encoding='utf-8')
+    jobs = art.Pages(art.Design(p), 'en', tmp_path / 'work').all()
+    home = next(doc for stem, doc, _, _ in jobs if stem == '02_home')
+    portrait_spots = len(art.POP_GROUND['portrait'][1])
+    # Each ground spot broadcasts: a source dot and four arcs, and no leaves.
+    assert home.count(' A') >= 4 * portrait_spots and home.count('stroke-linecap="round"') == 4 * portrait_spots
+    assert '<ellipse' not in home and 'Q' not in home.split('class="leaves"')[1].split('</svg>')[0]
+
+
+def test_pop_radar_and_signals_grounds(tmp_path):
+    for kind, marker in (('radar', 'fill="none" stroke='), ('signals', 'rotate(')):
+        p = _pop(tmp_path / kind)
+        toml = p.root / 'store' / 'art' / 'art.toml'
+        toml.write_text(POP_TOML.replace('layout = "pop"', f'layout = "pop"\nornament = "{kind}"', 1), encoding='utf-8')
+        jobs = art.Pages(art.Design(p), 'en', tmp_path / kind / 'work').all()
+        home = next(doc for stem, doc, _, _ in jobs if stem == '02_home')
+        ground = home.split('class="leaves"')[1].split('</svg>')[0]
+        assert ground.count(marker) >= 3, kind      # rings, or the turned broadcast marks
+
+
+def test_pop_wordmark_sized_to_the_name(tmp_path):
+    p = _pop(tmp_path)
+    toml = p.root / 'store' / 'art' / 'art.toml'
+    toml.write_text(POP_TOML.replace('layout = "pop"', 'layout = "pop"\nmascot_size = 0.77', 1), encoding='utf-8')
+    jobs = art.Pages(art.Design(p), 'en', tmp_path / 'work').all()
+    hero = next(doc for stem, doc, _, _ in jobs if stem == '01_hero')
+    assert '.brand .mascot{height:46px}' in hero and '.brand{align-items:baseline}' in hero
+    toml.write_text(POP_TOML.replace('layout = "pop"', 'layout = "pop"\nmascot_size = "big"', 1), encoding='utf-8')
+    with pytest.raises(art.UsageError):
+        art.Design(p)
+
+
 def test_pop_rejects_an_unknown_ornament(tmp_path):
     p = _pop(tmp_path)
     (p.root / 'store' / 'art' / 'art.toml').write_text(
@@ -400,6 +435,27 @@ def test_pop_right_to_left_pages_are_mirrored(tmp_path):
     assert "'Segoe UI'" in hero
 
 
+
+def test_pop_pills_can_stay_on_their_spot_on_right_to_left_pages(tmp_path):
+    ar = json.loads(json.dumps(POP_EN))
+    ar['dir'] = 'rtl'
+    p = _pop(tmp_path, {'en': POP_EN, 'ar': ar})
+    toml = p.root / 'store' / 'art' / 'art.toml'
+    toml.write_text('mirror_pills = false\n' + toml.read_text(encoding='utf-8'), encoding='utf-8')
+    home = list(art.Pages(art.Design(p), 'ar', tmp_path / 'w').all())[1][1]
+    # Kept where the capture shows the thing, still written right to left.
+    assert 'style="left:40px;top:1130px' in home and 'dir="rtl"' in home
+    assert 'left:380px;top:1740px;font-size:54px;transform:rotate(-2deg)' in home
+    toml.write_text('mirror_pills = "no"\n' + toml.read_text(encoding='utf-8'), encoding='utf-8')
+    with pytest.raises(art.UsageError):
+        art.Design(p)
+
+
+def test_indic_titles_get_room_for_their_vowel_signs(tmp_path):
+    p = _pop(tmp_path, {'en': POP_EN, 'hi': POP_EN})
+    hero = list(art.Pages(art.Design(p), 'hi', tmp_path / 'w').all())[0][1]
+    assert 'html[lang] h1{line-height:1.22}' in hero
+
 def _capture(path, colour):
     im = Image.new('RGB', (1080, 2340), colour)
     for x in range(800, 1040):              # the phone's own icons, to be painted out
@@ -433,3 +489,27 @@ def test_compare_holds_a_block_to_its_line_cap():
     got['02_home']['title']['lines'] = 2
     got['02_home']['pill.add']['over'] = False
     assert art.compare(got, ref) == []
+
+
+def test_key_screen_puts_the_capture_on_the_green_screen(tmp_path):
+    photo = Image.new('RGB', (400, 300), (200, 180, 160))
+    photo.paste((0, 255, 0), (100, 50, 160, 180))          # the phone's green screen
+    photo.paste((210, 170, 140), (95, 120, 115, 140))       # a thumb over its edge
+    photo.save(tmp_path / 'photo.png')
+    Image.new('RGB', (1080, 2340), (20, 60, 200)).save(tmp_path / 'screen.png')
+
+    out = art.key_screen(tmp_path / 'photo.png', tmp_path / 'screen.png', tmp_path / 'out.png')
+    im = Image.open(out).convert('RGB')
+    r, g, b = im.getpixel((130, 110))
+    assert b > g and b > r, 'the capture fills the screen'
+    assert im.getpixel((105, 130)) == (210, 170, 140), 'a finger over the screen stays'
+    assert im.getpixel((20, 20)) == (200, 180, 160), 'the rest of the photo is untouched'
+    greens = sum(1 for p in im.getdata() if p[1] > 150 and p[1] - p[0] > 60 and p[1] - p[2] > 60)
+    assert greens == 0
+
+
+def test_key_screen_refuses_a_photo_without_a_green_screen(tmp_path):
+    Image.new('RGB', (200, 100), 'white').save(tmp_path / 'photo.png')
+    Image.new('RGB', (1080, 2340), 'black').save(tmp_path / 'screen.png')
+    with pytest.raises(UsageError):
+        art.key_screen(tmp_path / 'photo.png', tmp_path / 'screen.png', tmp_path / 'out.png')

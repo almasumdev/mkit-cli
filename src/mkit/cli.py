@@ -96,7 +96,7 @@ def build_parser():
     from . import commands  # noqa: F401  (registers every command)
 
     parser = argparse.ArgumentParser(
-        prog='mkit', description='Android release, Play Console and Firebase operations.',
+        prog='mkit', description='Android and iOS release, Play Console, App Store Connect and Firebase operations.',
         epilog='`mkit commands` lists everything; `mkit <command> -h` explains one.')
     parser.add_argument('--version', action='version', version=f'mkit {__version__}')
     _global_flags(parser, suppress=False)

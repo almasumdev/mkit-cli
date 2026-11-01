@@ -1,11 +1,16 @@
 """How the app is doing: installs, conversion, vitals, crashes, reviews."""
+import re
 from datetime import datetime, timezone
 
-from .. import safety
-from ..cloud import auth, insight
+from .. import platforms, safety
+from ..cloud import appstore, auth, insight
+from ..errors import UsageError
 from ..registry import Arg, command, group
 
-group('reviews', 'Play reviews: read and reply')
+group('reviews', 'Play and App Store reviews: read and reply')
+
+# App Store review ids are UUIDs; Play's are not.
+_UUID = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}', re.I)
 
 
 def _wrap(fn, what):
@@ -79,32 +84,61 @@ def crashes(ctx, args):
     return {'issues': issues}
 
 
-@command('reviews list', 'Reviews with text from the last 7 days (the API limit)', risk='read',
-         needs=('play',),
-         args=(Arg('limit', 'how many', type=int, default=50),
-               Arg('translate', 'translate into this language, e.g. en'),
-               Arg('unanswered', 'only reviews without a reply', kind='flag')))
+@command('reviews list', 'Reviews with text: Play from the last 7 days (the API limit), App Store all',
+         risk='read',
+         args=(Arg('limit', 'how many, per store', type=int, default=50),
+               Arg('translate', 'Play: translate into this language, e.g. en'),
+               Arg('unanswered', 'only reviews without a reply', kind='flag'),
+               platforms.ARG),
+         examples=('mkit reviews list', 'mkit reviews list --unanswered', 'mkit reviews list --platform ios'))
 def reviews_list(ctx, args):
-    items = _wrap(lambda: insight.reviews(ctx, args.limit, args.translate), 'Play reviews')
+    stores = platforms.chosen(ctx.project, args.platform)
+    items = []
+    if 'android' in stores:
+        items += [dict(r, store='play') for r in
+                  _wrap(lambda: insight.reviews(ctx, args.limit, args.translate), 'Play reviews')]
+    if 'ios' in stores:
+        items += appstore.reviews(appstore.Client(ctx), args.limit)
     if args.unanswered:
         items = [r for r in items if not r['replied']]
     if not ctx.out.json:
         if not items:
-            ctx.out.line('no reviews with text in the last 7 days (older ones: `mkit stats` has ratings)')
+            ctx.out.line('no reviews with text' + (' in the last 7 days (older ones: `mkit stats` has ratings)'
+                                                   if stores == ['android'] else ''))
         for r in items:
             when = datetime.fromtimestamp(int(r['date']), timezone.utc).date() if r['date'] else ''
-            ctx.out.line(f'  {"*" * (r["stars"] or 0):5} {when}  {r["author"]}  v{r["version"] or "?"}  '
+            where = ('App Store ' + (r.get('territory') or '')) if r['store'] == 'appstore' else 'Play'
+            ctx.out.line(f'  {"*" * (r["stars"] or 0):5} {when}  {r["author"]}  {where}  v{r["version"] or "?"}  '
                          f'{"replied" if r["replied"] else "NO REPLY"}   id {r["id"]}')
+            if r.get('title'):
+                ctx.out.line(f'        {r["title"]}', 'bold')
             ctx.out.line(f'        {r["text"]}')
     return {'reviews': items}
 
 
-@command('reviews reply', 'Reply to a review (public, 350 characters)', risk='publish', needs=('play',),
+def _review_store(ctx, review_id, wanted):
+    """Which store a review id belongs to: --platform if given, the only store
+    this app has, or the id's own shape (App Store ids are UUIDs)."""
+    if wanted == 'both':
+        raise UsageError('a reply goes to one store; pass --platform android or ios')
+    stores = platforms.chosen(ctx.project, wanted)
+    if len(stores) == 1:
+        return stores[0]
+    return 'ios' if _UUID.fullmatch(review_id) else 'android'
+
+
+@command('reviews reply', 'Reply to a review in public (Play 350 characters, App Store 5970)',
+         risk='publish',
          args=(Arg('id', 'review id from `mkit reviews list`', kind='positional'),
-               Arg('text', 'the reply', kind='positional')))
+               Arg('text', 'the reply', kind='positional'),
+               platforms.ARG))
 def reviews_reply(ctx, args):
-    safety.confirm(ctx, 'Post a public reply to a review', [args.text])
+    store = _review_store(ctx, args.id, args.platform)
+    safety.confirm(ctx, f'Post a public reply to a {platforms.STORES[store]} review', [args.text])
     if ctx.dry_run:
-        return {'id': args.id, 'text': args.text, 'dry_run': True}
-    _wrap(lambda: insight.reply(ctx, args.id, args.text), 'Play reviews')
-    return {'id': args.id, 'replied': True}
+        return {'id': args.id, 'text': args.text, 'store': store, 'dry_run': True}
+    if store == 'ios':
+        appstore.reply(appstore.Client(ctx), args.id, args.text)
+    else:
+        _wrap(lambda: insight.reply(ctx, args.id, args.text), 'Play reviews')
+    return {'id': args.id, 'replied': True, 'store': store}

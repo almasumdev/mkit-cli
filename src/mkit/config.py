@@ -26,7 +26,7 @@ PROJECT_FILE = 'mkit.toml'
 KINDS = ('flutter', 'android', 'android-wear')
 
 # Tables that switch a feature on by being present. Order is how doctor lists them.
-FEATURES = ('play', 'store', 'firebase', 'notify.telegram', 'aso', 'art', 'hooks')
+FEATURES = ('play', 'appstore', 'store', 'firebase', 'notify.telegram', 'aso', 'art', 'hooks')
 
 
 def home():

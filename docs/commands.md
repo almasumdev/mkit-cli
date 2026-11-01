@@ -1,6 +1,6 @@
 # mkit command reference
 
-Generated from the command registry (mkit 0.5.x). Do not edit by hand: run `python scripts/gen_docs.py`.
+Generated from the command registry (mkit 0.7.x). Do not edit by hand: run `python scripts/gen_docs.py`.
 
 Global options, accepted before or after any command: `--json`, `--human`, `--project PATH`, `--dry-run`, `--strict`, `--yes --confirm PACKAGE`, `--no-color`.
 
@@ -118,7 +118,7 @@ mkit logs [--device DEVICE] [--all] [-r|--release]
 
 | Argument | What |
 |---|---|
-| `--device` | adb serial to use when several are attached |
+| `--device` | adb serial (or iOS UDID) to use when several are attached |
 | `--all` | the whole device log, not just this app's |
 | `-r, --release` | the release (Play) install instead of the debug one |
 
@@ -126,22 +126,23 @@ mkit logs [--device DEVICE] [--all] [-r|--release]
 
 `read`
 
-Flutter apps run through `flutter run`: r hot reload, R hot restart, q quit, logs in the same terminal. Native apps are built with Gradle, installed and opened; -l then follows logcat, where Shift+R builds and installs the current code and restarts the app.
+Flutter apps run through `flutter run`: r hot reload, R hot restart, q quit, logs in the same terminal. Native apps are built with Gradle, installed and opened; -l then follows logcat, where Shift+R builds and installs the current code and restarts the app. On a Mac, -i runs a Flutter app on an iPhone (-p) or a booted simulator (-e), and so does a plain `mkit run` when no Android device is attached but an iOS one is. Without a terminal, an iPhone gets a release build (a debug Flutter app will not start without flutter attached) and a simulator a debug one.
 
 ```
-mkit run [-p|--phone] [-e|--emulator] [-c|--clean] [-t|--test] [-r|--release] [-l|--logs] [--install] [--device DEVICE]
+mkit run [-p|--phone] [-e|--emulator] [-i|--ios] [-c|--clean] [-t|--test] [-r|--release] [-l|--logs] [--install] [--device DEVICE]
 ```
 
 | Argument | What |
 |---|---|
 | `-p, --phone` | use a physical phone |
-| `-e, --emulator` | use a running emulator |
+| `-e, --emulator` | use a running emulator (iOS: a booted simulator) |
+| `-i, --ios` | Flutter apps on a Mac: an iPhone or simulator instead of Android |
 | `-c, --clean` | first-install state: uninstall for every user and wipe backup first |
 | `-t, --test` | run the project's tests on the device instead |
 | `-r, --release` | build the release variant |
 | `-l, --logs` | native apps: follow this app's logcat afterwards (Shift+R rebuilds, installs and restarts) |
 | `--install` | Flutter apps: build, install and open without attaching (no hot reload); used automatically when not at a terminal |
-| `--device` | adb serial to use when several are attached |
+| `--device` | adb serial (or iOS UDID) to use when several are attached |
 
 Examples:
 
@@ -152,6 +153,8 @@ mkit run -c -p
 mkit run -r
 mkit run -t
 mkit run --install -l
+mkit run -i
+mkit run -i -e
 ```
 
 ### mkit studio
@@ -189,28 +192,29 @@ mkit version
 
 | Command | Risk | What |
 |---|---|---|
-| `deploy` | publish | Bump, build and release to a Play track (internal by default) |
-| `promote` | publish | Move a tested release to another track, keeping its notes and name |
+| `deploy` | publish | Bump, build and release to Play (internal by default) and TestFlight |
+| `promote` | publish | Move a tested release on: to another Play track, or TestFlight to App Store review |
 | `rollout` | publish | Change a staged production rollout: a percentage, halt, resume or complete |
 | `share` | write | Build the release bundle and get an internal app sharing link |
-| `status` | read | What every Play track holds (versions, rollout, notes) |
+| `status` | read | What every Play track, TestFlight and the App Store hold |
 
 ### mkit deploy
 
-`publish`, needs `[play]` in mkit.toml
+`publish`
 
-Bump, build and release to a Play track (internal by default)
+Releases to every store this app has switched on: [play] to a Play track, [appstore] to TestFlight. --platform android|ios releases to one. iOS builds need macOS with Xcode; on another machine, or a Mac that cannot sign for the team, an app with both stores ships Android and skips iOS with a warning. `none` releases the version already in the file without a bump commit: to send a store the version the other one already has.
 
 ```
-mkit deploy [level] [--track TRACK] [--rollout ROLLOUT] [--same-notes]
+mkit deploy [level] [--track TRACK] [--rollout ROLLOUT] [--same-notes] [--platform PLATFORM]
 ```
 
 | Argument | What |
 |---|---|
-| `level` | version bump (one of major, minor, patch) (default patch) |
-| `--track` | track to release to (one of internal, closed, open, prod) (default internal) |
-| `--rollout` | production only: staged rollout percentage, e.g. 20 |
+| `level` | version bump; none ships the version already in the file (one of major, minor, patch, none) (default patch) |
+| `--track` | Play track to release to (one of internal, closed, open, prod) (default internal) |
+| `--rollout` | Play production only: staged rollout percentage, e.g. 20 |
 | `--same-notes` | ship the release note unchanged from the last release |
+| `--platform` | android (Google Play), ios (App Store) or both; default: every store this app has switched on (one of android, ios, both) |
 
 Examples:
 
@@ -218,24 +222,28 @@ Examples:
 mkit deploy
 mkit deploy minor
 mkit deploy --dry-run
+mkit deploy --platform ios
+mkit deploy none --platform ios
 mkit deploy --yes --confirm com.example.app
 ```
 
 ### mkit promote
 
-`publish`, needs `[play]` in mkit.toml
+`publish`
 
-Move a tested release to another track, keeping its notes and name
+Play: points the destination track at what the source track holds, with its release name and notes. iOS (prod only): makes or reuses the App Store version for the build, attaches it, writes What's New from what its TestFlight testers were told, and submits it for review; [appstore] release says whether it goes live when approved (after_approval, the default) or by hand (manual).
 
 ```
-mkit promote [to] [--from FROM] [--rollout ROLLOUT]
+mkit promote [to] [--from FROM] [--rollout ROLLOUT] [--build BUILD] [--platform PLATFORM]
 ```
 
 | Argument | What |
 |---|---|
 | `to` | destination track (one of internal, closed, open, prod) (default prod) |
 | `--from` | source track (one of internal, closed, open, prod) (default internal) |
-| `--rollout` | production only: staged rollout percentage, e.g. 20 |
+| `--rollout` | Play production only: staged rollout percentage, e.g. 20 |
+| `--build` | iOS: the TestFlight build number to submit (default: the newest processed one) |
+| `--platform` | android (Google Play), ios (App Store) or both; default: every store this app has switched on (one of android, ios, both) |
 
 Examples:
 
@@ -243,6 +251,8 @@ Examples:
 mkit promote
 mkit promote closed
 mkit promote prod --from closed --rollout 20
+mkit promote --platform ios
+mkit promote --platform ios --build 104
 ```
 
 ### mkit rollout
@@ -284,12 +294,23 @@ mkit share [--no-build]
 
 ### mkit status
 
-`read`, needs `[play]` in mkit.toml
+`read`
 
-What every Play track holds (versions, rollout, notes)
+What every Play track, TestFlight and the App Store hold
+
+```
+mkit status [--platform PLATFORM]
+```
+
+| Argument | What |
+|---|---|
+| `--platform` | android (Google Play), ios (App Store) or both; default: every store this app has switched on (one of android, ios, both) |
+
+Examples:
 
 ```
 mkit status
+mkit status --platform ios
 ```
 
 ## Store
@@ -525,8 +546,8 @@ mkit products plan
 | `aso research` | read | Find phrases people type and score which are worth targeting (mkit guide aso) |
 | `aso score` | read | How beatable page one is for each keyword (weakest top-5 install count) |
 | `crashes` | read | Top crash and ANR clusters with where they happen |
-| `reviews list` | read | Reviews with text from the last 7 days (the API limit) |
-| `reviews reply` | publish | Reply to a review (public, 350 characters) |
+| `reviews list` | read | Reviews with text: Play from the last 7 days (the API limit), App Store all |
+| `reviews reply` | publish | Reply to a review in public (Play 350 characters, App Store 5970) |
 | `stats` | read | Installs, uninstalls, active devices, store conversion, ratings, countries |
 | `vitals` | read | Crash and ANR rates per version (Play Developer Reporting API) |
 
@@ -618,34 +639,44 @@ mkit crashes [--limit LIMIT]
 
 ### mkit reviews list
 
-`read`, needs `[play]` in mkit.toml
+`read`
 
-Reviews with text from the last 7 days (the API limit)
+Reviews with text: Play from the last 7 days (the API limit), App Store all
 
 ```
-mkit reviews list [--limit LIMIT] [--translate TRANSLATE] [--unanswered]
+mkit reviews list [--limit LIMIT] [--translate TRANSLATE] [--unanswered] [--platform PLATFORM]
 ```
 
 | Argument | What |
 |---|---|
-| `--limit` | how many (default 50) |
-| `--translate` | translate into this language, e.g. en |
+| `--limit` | how many, per store (default 50) |
+| `--translate` | Play: translate into this language, e.g. en |
 | `--unanswered` | only reviews without a reply |
+| `--platform` | android (Google Play), ios (App Store) or both; default: every store this app has switched on (one of android, ios, both) |
+
+Examples:
+
+```
+mkit reviews list
+mkit reviews list --unanswered
+mkit reviews list --platform ios
+```
 
 ### mkit reviews reply
 
-`publish`, needs `[play]` in mkit.toml
+`publish`
 
-Reply to a review (public, 350 characters)
+Reply to a review in public (Play 350 characters, App Store 5970)
 
 ```
-mkit reviews reply <id> <text>
+mkit reviews reply <id> <text> [--platform PLATFORM]
 ```
 
 | Argument | What |
 |---|---|
 | `id` | review id from `mkit reviews list` |
 | `text` | the reply |
+| `--platform` | android (Google Play), ios (App Store) or both; default: every store this app has switched on (one of android, ios, both) |
 
 ### mkit stats
 
@@ -853,7 +884,7 @@ mkit rules
 | `doctor` | read | Check tools, settings and credentials for this project |
 | `guide` | read | How an app should do what every app has to do, filled in with your studio's details |
 | `init` | write | Link this app folder to mkit (mkit.toml + launchers) |
-| `manual` | read | What only Play Console can do (no API), as a checklist |
+| `manual` | read | What only Play Console or App Store Connect can do (no API), as a checklist |
 | `schema` | read | Input schema and details of one command |
 | `self status` | read | The engine's version, how it was installed, and whether a newer one exists |
 | `self update` | write | Update mkit: pull an editable checkout, or name the upgrade command |
@@ -946,7 +977,7 @@ mkit init --dry-run
 
 `read`
 
-What only Play Console can do (no API), as a checklist
+In an app folder, only the stores it has switched on; anywhere else, both.
 
 ```
 mkit manual
@@ -956,6 +987,7 @@ Examples:
 
 ```
 mkit manual
+mkit manual --json
 ```
 
 ### mkit schema
@@ -1006,6 +1038,9 @@ mkit self update
 | `art build` | write | Draw the screenshots and feature graphic for each language |
 | `art check` | read | Line counts of every language against the reference (text only, no images) |
 | `art init` | write | Set up store art: the art folder, [art] in mkit.toml, .gitignore lines |
+| `testflight builds` | read | Uploaded iOS builds, newest first, and whether testers can have them |
+| `testflight notes` | publish | Set a build's What to Test from the what's new files |
+| `testflight upload` | publish | Send a built IPA to TestFlight (the last one built, unless --ipa) |
 
 ### mkit art build
 
@@ -1067,6 +1102,63 @@ Examples:
 mkit art init
 ```
 
+### mkit testflight builds
+
+`read`, needs `[appstore]` in mkit.toml
+
+Uploaded iOS builds, newest first, and whether testers can have them
+
+```
+mkit testflight builds [--limit LIMIT]
+```
+
+| Argument | What |
+|---|---|
+| `--limit` | how many (default 20) |
+
+### mkit testflight notes
+
+`publish`, needs `[appstore]` in mkit.toml
+
+The same files Play's release notes come from ([store] whatsnew_dir), one per language, matched to the languages the app has on TestFlight.
+
+```
+mkit testflight notes [--build BUILD]
+```
+
+| Argument | What |
+|---|---|
+| `--build` | build number (default: this checkout's version code) |
+
+Examples:
+
+```
+mkit testflight notes
+mkit testflight notes --build 104
+mkit testflight notes --dry-run
+```
+
+### mkit testflight upload
+
+`publish`, needs `[appstore]` in mkit.toml
+
+For an upload `mkit deploy` could not finish, without building again: the version and build number come from inside the IPA. --dry-run has App Store Connect validate the IPA and uploads nothing. What to Test is set with `mkit testflight notes` once the build is listed.
+
+```
+mkit testflight upload [--ipa IPA]
+```
+
+| Argument | What |
+|---|---|
+| `--ipa` | path to the .ipa (default: the newest in build/ios/ipa) |
+
+Examples:
+
+```
+mkit testflight upload
+mkit testflight upload --dry-run
+```
+
 ## Command groups
 
 - `art`: store screenshots and feature graphic, built from captures and captions
@@ -1078,7 +1170,8 @@ mkit art init
 - `prices`: Google Play's regional prices
 - `products`: one-time products, their offers, and subscriptions
 - `remoteconfig`: Firebase Remote Config template
-- `reviews`: Play reviews: read and reply
+- `reviews`: Play and App Store reviews: read and reply
 - `self`: the mkit engine itself: version, updates
 - `testers`: Google Groups on testing tracks
+- `testflight`: TestFlight: builds, upload, What to Test
 - `whatsnew`: release notes (what's new) files

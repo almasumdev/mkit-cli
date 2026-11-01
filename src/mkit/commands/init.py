@@ -105,6 +105,11 @@ activity = ".MainActivity"
 # [play]
 # internal_testing_url = ""
 
+# [appstore]                          # iOS: TestFlight and App Store review (Flutter apps)
+# bundle_id = "com.example.app"       # default: the Runner target's bundle id in Xcode
+# team_id   = ""                      # default: the Xcode project's DEVELOPMENT_TEAM
+# release   = "after_approval"        # or "manual": you press Release in App Store Connect
+
 # [store]
 # listing_dir  = "store/listing"      # everything the store shows lives under store/
 # art_dir      = "store"
@@ -133,6 +138,13 @@ ENV_TEMPLATE = """\
 # Google Play, for releases, the listing, products, reviews and vitals.
 # Play Console > Users and permissions, invite the service account.
 # MKIT_PLAY_SERVICE_ACCOUNT_JSON_BASE64=
+
+# App Store Connect, for TestFlight, App Store review and reviews (one key for
+# every app, so usually in ~/.mkit/.env). Users and Access > Integrations >
+# App Store Connect API: a team key, App Manager role. The JSON is
+# {"key_id": "...", "issuer_id": "...", "private_key": "<the .p8 text>"}; a
+# path works too, as MKIT_APP_STORE_CONNECT_FILE=/outside/the/repo/key.json.
+# MKIT_APP_STORE_CONNECT_JSON_BASE64=
 
 # Firebase, for Firestore rules, Remote Config and the update document.
 # Project settings > Service accounts > Generate new private key.

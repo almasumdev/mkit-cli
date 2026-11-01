@@ -37,6 +37,13 @@ upload_timeout = 600          # seconds per upload request
 upload_chunk_mb = 4
 reports_bucket = "..."        # override MKIT_PLAY_REPORTS_BUCKET for this app
 
+[appstore]                    # iOS (Flutter apps): TestFlight, App Store review, reviews
+bundle_id = "com.example.app" # default: the Runner target's PRODUCT_BUNDLE_IDENTIFIER in Xcode
+team_id = "ABCDE12345"        # default: the Xcode project's DEVELOPMENT_TEAM
+release = "after_approval"    # or "manual": the approved version waits for Release in App Store Connect
+wait_minutes = 10             # how long deploy waits for the build to be listed, to set What to Test
+export_options = "..."        # optional: the app's own ExportOptions.plist (default: automatic signing)
+
 [store]                       # store files kept in the repo
 listing_dir = "store/listing"       # <code>.md: three fenced blocks (title, short, full); default docs/store-listing
 art_dir = "store"                     # feature/<code>.png, screenshots/<code>/, wear/<code>/
@@ -281,8 +288,26 @@ trial_id = "free-trial"               # optional offer id, default free-trial
 ```
 
 Every local price is the smallest amount ending in 99 worth at least the USD
-anchor. Regions not listed get Play's own conversion. `products apply` never
-deletes anything: not products, not offers.
+anchor. A product or subscription is sold in every region Play sells in:
+a region not listed keeps the price it already has on Play, or, where Play
+does not sell it yet, gets Play's own conversion of the USD price (held at
+the nominal amount in the `pin_nominal` currencies). Play's "other regions"
+price only reaches markets it adds later, so each region is sent.
+`products apply` never deletes anything: not products, not offers, not
+regions.
+
+`ending` under `[pricing]` prices every region from the file instead: Play's
+conversion of the USD price, rounded up to the next price with that ending,
+nominal in the `pin_nominal` currencies. `"99"`: `3.79` to `3.99`, `110` to
+`199` (whole units from 100 up). `"49/99"` also allows 49, so the price stays
+closer to the conversion: `1.39` to `1.49`, `110` to `149`, `1400` to `1449`,
+and from 10,000 up 499 or 999 (`18000` to `18499`). It replaces what Play
+charges now, so `plan` lists every region that moves. Regions listed under
+`[pricing.regions]` with a rate in `[pricing.rates]` follow the same ending
+from that rate (market rates keep every price close to the USD one and never
+under it).
+Fields Play holds that the file does not model (a purchase option's
+withdrawal right, a base plan's offer tags) are kept on every update.
 
 ### Free trials
 
@@ -361,9 +386,36 @@ topic = ["grocery", "list", "shopping"]         # optional: a found phrase must 
 | Key | File | What |
 |---|---|---|
 | `MKIT_PLAY_SERVICE_ACCOUNT_JSON_BASE64` | `~/.mkit/.env` | Play service account (all apps) |
+| `MKIT_APP_STORE_CONNECT_JSON_BASE64` | `~/.mkit/.env` | App Store Connect team API key (all apps): `{"key_id", "issuer_id", "private_key"}`, the last being the `.p8` text |
 | `MKIT_TELEGRAM_JSON_BASE64` | `~/.mkit/.env` | `{"bot_token", "chat_id"}` |
 | `MKIT_PLAY_REPORTS_BUCKET` | `~/.mkit/.env` | Play bulk reports bucket |
 | `MKIT_FIREBASE_SERVICE_ACCOUNT_JSON_BASE64` | `<app>/.env` | this app's Firebase project |
 
 Any `*_JSON_BASE64` key also works as `*_FILE=path`. The shell environment
 beats the app's `.env`, which beats `~/.mkit/.env`.
+
+## Two stores
+
+`[play]` and `[appstore]` are independent: an app has either or both. `deploy`,
+`status`, `promote` and `reviews` work on every store the app has switched on;
+`--platform android` or `--platform ios` narrows one call to one store.
+
+- **One version.** A Flutter app's Info.plist reads the pubspec version
+  (`$(FLUTTER_BUILD_NAME)`, `$(FLUTTER_BUILD_NUMBER)`), so one bump is the
+  Play versionCode and the iOS build number, and neither store is ever given a
+  number twice.
+- **One set of notes.** The `whatsnew-<locale>` files become Play's what's
+  new, TestFlight's What to Test, and, when the build is promoted, the App
+  Store's What's New. Play locale codes are matched to App Store ones
+  (`zh-CN` to `zh-Hans`, `en-US` serving `en-GB` when there is no `en-GB`).
+- **Where iOS builds.** Building and uploading needs macOS with Xcode. On
+  another machine, or on a Mac that cannot sign for the app's team, `deploy`
+  ships Android and skips iOS with a warning; send TestFlight that same version,
+  once signing works, with `mkit deploy none --platform ios`. Naming the
+  platform (`--platform both`) or `--strict` makes a signing failure fatal.
+  Reading App Store Connect (`status`, `reviews`, `promote --platform ios`)
+  works anywhere.
+- **Export compliance.** Put `ITSAppUsesNonExemptEncryption` in
+  `ios/Runner/Info.plist` (`false` for an app that only uses HTTPS and the
+  platform's crypto). Without it every TestFlight build waits for that answer
+  by hand; `mkit doctor` says so.

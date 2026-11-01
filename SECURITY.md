@@ -1,7 +1,7 @@
 # Security
 
-mkit handles credentials that can publish to Google Play and write to Firebase,
-so a bug here can be worth more than the tool is.
+mkit handles credentials that can publish to Google Play and the App Store and
+write to Firebase, so a bug here can be worth more than the tool is.
 
 ## Reporting
 

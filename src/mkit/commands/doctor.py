@@ -17,13 +17,14 @@ import shutil
 import sys
 from pathlib import Path
 
-from .. import __version__, config
+from .. import __version__, config, kinds, platforms
 from ..errors import FAILED, MkitError
 from ..registry import command
 
 # feature -> credentials it cannot work without
 FEATURE_CREDENTIALS = {
     'play': ('PLAY_SERVICE_ACCOUNT',),
+    'appstore': ('APP_STORE_CONNECT',),
     'firebase': ('FIREBASE_SERVICE_ACCOUNT',),
     'notify.telegram': ('TELEGRAM',),
 }
@@ -44,6 +45,7 @@ STORE_KEYS = {
 
 FEATURE_WHAT = {
     'play': 'Google Play: upload, tracks, listing, products, reviews, vitals',
+    'appstore': 'App Store Connect: TestFlight upload, App Store review, reviews',
     'store': 'store listing, art, what\'s new and data safety files',
     'firebase': 'Firestore rules, update doc, Remote Config, symbols',
     'notify.telegram': 'Telegram message after deploy and promote',
@@ -88,9 +90,15 @@ def _credential(ctx, name):
     except MkitError as e:
         return {'name': name, 'status': 'unreadable', 'source': source, 'error': e.message}
     info = {'name': name, 'status': 'ok', 'source': source}
-    for key in ('client_email', 'project_id'):
+    for key in ('client_email', 'project_id', 'key_id', 'issuer_id'):
         if data.get(key):
             info[key] = data[key]
+    if name == 'APP_STORE_CONNECT':
+        from ..cloud import appstore
+        try:
+            appstore.token(data)  # signs one, which proves the .p8 text is a usable key
+        except MkitError as e:
+            info.update(status='unreadable', error=e.message)
     if name == 'TELEGRAM' and not (data.get('bot_token') and data.get('chat_id')):
         info.update(status='unreadable', error='needs bot_token and chat_id')
     return info
@@ -116,9 +124,12 @@ def doctor(ctx, args):
             if not project.get(key):
                 report['problems'].append(f'{key} is not set in mkit.toml')
 
-    wanted = ['git', 'adb']
+    ios = bool(project and project.has('appstore'))
+    wanted = ['git'] + ([] if ios and not project.has('play') else ['adb'])
     if project and project.kind == 'flutter':
         wanted.append('flutter')
+    if ios and platforms.is_mac():
+        wanted += ['xcrun', 'xcodebuild']
     if project and project.section('firebase').get('rules'):
         wanted.append('firebase')
     for tool in wanted:
@@ -137,6 +148,8 @@ def doctor(ctx, args):
                 entry['credentials'] = creds
                 bad = [c for c in creds if c['status'] != 'ok']
                 entry['status'] = 'broken' if bad else 'on'
+                if feature == 'appstore':
+                    _ios_checks(project, entry, report)
                 if feature == 'store':
                     missing = [k for k in STORE_KEYS if not project.get(f'store.{k}')]
                     entry['missing'] = missing
@@ -157,6 +170,23 @@ def doctor(ctx, args):
     return report
 
 
+def _ios_checks(project, entry, report):
+    """What the iOS side of a release needs from the project itself."""
+    kind = kinds.for_project(project)
+    if kind.ios_dir is None or not kind.ios_dir.is_dir():
+        report['problems'].append('[appstore] is on, but this app has no ios/ project'
+                                  + ('' if kind.ios_dir else f' (kind "{project.kind}")'))
+        return
+    entry['bundle_id'] = kind.ios_bundle_id()
+    entry['team_id'] = kind.ios_team()
+    if not platforms.can_build_ios():
+        report['unavailable'].append('this machine cannot build iOS (macOS with Xcode), so deploy '
+                                     'skips TestFlight; status, reviews and promote --platform ios work')
+    if not kind.declares_encryption():
+        report['unavailable'].append('ios/Runner/Info.plist has no ITSAppUsesNonExemptEncryption, so '
+                                     'every TestFlight build waits for an export compliance answer by hand')
+
+
 def _print_report(out, report):
     eng = report['engine']
     out.heading(f'mkit {eng["version"]}')
@@ -173,8 +203,11 @@ def _print_report(out, report):
         rows = []
         for f in report['features']:
             creds = ', '.join(
-                f'{c["name"]}: {c["status"]}' + (f' ({c["client_email"]})' if c.get('client_email') else '')
+                f'{c["name"]}: {c["status"]}' + (f' ({c["client_email"]})' if c.get('client_email') else
+                                                 f' (key {c["key_id"]})' if c.get('key_id') else '')
                 for c in f['credentials'])
+            if f.get('bundle_id'):
+                creds += f'; {f["bundle_id"]}' + (f', team {f["team_id"]}' if f.get('team_id') else '')
             rows.append((f['feature'], f['status'], creds or f['what']))
         out.table(rows, ('feature', 'status', 'details'))
     out.line()

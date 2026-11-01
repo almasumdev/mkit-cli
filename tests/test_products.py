@@ -357,3 +357,81 @@ def test_a_trial_that_is_not_a_play_duration_is_refused(tmp_path, trial):
     with pytest.raises(Exception) as e:
         money.load(config.load(project=root))
     assert e.value.code == 'BAD_PRODUCTS'
+
+
+SUBS = '''regions_version = "2022/02"
+
+[[subscription]]
+id = "cloud_monthly"
+base_plan = "monthly"
+period = "P1M"
+usd = 0.99
+title = "Cloud"
+'''
+
+
+def test_a_subscription_sells_in_every_region_play_does(capsys, monkeypatch, app):
+    # otherRegionsConfig reaches only markets Play adds later, so each region is sent.
+    fake = FakePlay()
+    fake.money.convert.update({'DE': ('EUR', 0.9), 'BD': ('BDT', 120)})
+    _write(app, SUBS)
+    code, _ = _apply(capsys, monkeypatch, app, fake)
+    assert code == 0
+    configs = fake.money.subs['cloud_monthly']['basePlans'][0]['regionalConfigs']
+    prices = {c['regionCode']: (c['price']['currencyCode'], money.amount_of(c['price'])) for c in configs}
+    # Play's conversion, except EUR held at the nominal 0.99.
+    assert prices == {'BD': ('BDT', 118.8), 'DE': ('EUR', 0.99), 'IN': ('INR', 89.1), 'US': ('USD', 0.99)}
+    assert _plan(capsys, monkeypatch, app, fake)[0] == 0
+
+
+def test_a_region_missing_on_play_is_added_and_live_prices_are_kept(capsys, monkeypatch, app):
+    fake = FakePlay()
+    _write(app, SUBS)
+    assert _apply(capsys, monkeypatch, app, fake)[0] == 0
+    base = fake.money.subs['cloud_monthly']['basePlans'][0]
+    # A price set in Play Console stays; a market Play now sells in is added.
+    for c in base['regionalConfigs']:
+        if c['regionCode'] == 'IN':
+            c['price'] = money.money('INR', 79)
+    fake.money.convert['BD'] = ('BDT', 120)
+    code, data = _plan(capsys, monkeypatch, app, fake)
+    change, = data['result']['changes']
+    assert code == 10 and change['prices'] == {'BD': {'from': None, 'to': 118.8}}
+
+
+
+@pytest.mark.parametrize('ending, amount, price', [
+    ('99', 0.7, 0.99), ('99', 1.59, 1.99), ('99', 3.79, 3.99), ('99', 58.99, 58.99), ('99', 21, 21.99),
+    ('99', 110, 199), ('99', 1400, 1499), ('99', 18000, 18099),
+    ('49/99', 1.39, 1.49), ('49/99', 1.59, 1.99), ('49/99', 0.7, 0.99), ('49/99', 58.99, 58.99),
+    ('49/99', 110, 149), ('49/99', 150, 199), ('49/99', 149, 149), ('49/99', 1400, 1449),
+    ('49/99', 9990, 9999), ('49/99', 18000, 18499), ('49/99', 179000, 179499), ('49/99', 35900, 35999)])
+def test_ending_price_rounds_up_to_the_next_ending(ending, amount, price):
+    assert money.ending_price(amount, ending) == price
+
+
+def test_an_ending_prices_every_region_and_replaces_live_prices(capsys, monkeypatch, app):
+    fake = FakePlay()
+    fake.money.convert.update({'DE': ('EUR', 0.9), 'BD': ('BDT', 150), 'AE': ('AED', 3.83)})
+    _write(app, SUBS)
+    assert _apply(capsys, monkeypatch, app, fake)[0] == 0
+    base = fake.money.subs['cloud_monthly']['basePlans'][0]
+    base['offerTags'] = [{'tag': 'kept'}]          # set in Play Console, not in the file
+    _write(app, SUBS.replace('regions_version = "2022/02"\n',
+                             'regions_version = "2022/02"\n[pricing]\nending = "99"\n'))
+    assert _apply(capsys, monkeypatch, app, fake)[0] == 0
+    base = fake.money.subs['cloud_monthly']['basePlans'][0]
+    prices = {c['regionCode']: money.amount_of(c['price']) for c in base['regionalConfigs']}
+    assert prices == {'AE': 3.99, 'BD': 199, 'DE': 0.99, 'IN': 89.99, 'US': 0.99}  # 148.5 BDT, 89.1 INR
+    assert base['offerTags'] == [{'tag': 'kept'}]
+
+
+def test_plan_warns_when_play_prices_at_a_newer_regions_version(capsys, monkeypatch, app):
+    fake = FakePlay()
+    fake.money.region_version = '2026/01'
+    _write(app, PRODUCTS)
+    code, data = _plan(capsys, monkeypatch, app, fake)
+    assert any('2026/01' in w and 'regions_version' in w for w in data['warnings'])
+    fake.money.region_version = '2022/02'
+    code, data = _plan(capsys, monkeypatch, app, fake)
+    assert not any('regions_version' in w for w in data['warnings'])

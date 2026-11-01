@@ -124,8 +124,9 @@ def listing_pull(ctx, args):
         path = ctx.project.root / args.out
     else:
         folder = ctx.project.path('store.backup_dir', 'console')
-        folder.mkdir(parents=True, exist_ok=True)
         path = folder / f'backup-listings-{datetime.now():%Y%m%d-%H%M%S}.json'
+    # --out may name a folder that does not exist yet; the listing was read, so save it.
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
     if not ctx.out.json:
         ctx.out.line(f'{len(listings)} locale(s) saved to {path}')

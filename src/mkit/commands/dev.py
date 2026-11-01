@@ -3,12 +3,12 @@ import os
 import sys
 
 from .. import device as dev
-from .. import kinds, proc, toolchain
-from ..errors import UsageError
+from .. import idevice, kinds, platforms, proc, toolchain
+from ..errors import MkitError, UsageError
 from ..git import BUMP_PREFIX, Repo
 from ..registry import Arg, command
 
-DEVICE_ARG = Arg('device', 'adb serial to use when several are attached')
+DEVICE_ARG = Arg('device', 'adb serial (or iOS UDID) to use when several are attached')
 
 
 def default_log_tags(project):
@@ -20,7 +20,9 @@ def default_log_tags(project):
 
 @command('run', 'Build, install and launch the app on a device', risk='read',
          args=(Arg('phone', 'use a physical phone', kind='flag', short='p'),
-               Arg('emulator', 'use a running emulator', kind='flag', short='e'),
+               Arg('emulator', 'use a running emulator (iOS: a booted simulator)', kind='flag', short='e'),
+               Arg('ios', 'Flutter apps on a Mac: an iPhone or simulator instead of Android',
+                   kind='flag', short='i'),
                Arg('clean', 'first-install state: uninstall for every user and wipe backup first',
                    kind='flag', short='c'),
                Arg('test', "run the project's tests on the device instead", kind='flag', short='t'),
@@ -31,16 +33,22 @@ def default_log_tags(project):
                               '(no hot reload); used automatically when not at a terminal', kind='flag'),
                DEVICE_ARG),
          examples=('mkit run', 'mkit run -p', 'mkit run -c -p', 'mkit run -r', 'mkit run -t',
-                   'mkit run --install -l'),
+                   'mkit run --install -l', 'mkit run -i', 'mkit run -i -e'),
          description='Flutter apps run through `flutter run`: r hot reload, R hot restart, q quit, '
                      'logs in the same terminal. Native apps are built with Gradle, installed and '
                      'opened; -l then follows logcat, where Shift+R builds and installs the '
-                     'current code and restarts the app.')
+                     'current code and restarts the app. On a Mac, -i runs a Flutter app on an '
+                     'iPhone (-p) or a booted simulator (-e), and so does a plain `mkit run` when '
+                     'no Android device is attached but an iOS one is. Without a terminal, an '
+                     'iPhone gets a release build (a debug Flutter app will not start without '
+                     'flutter attached) and a simulator a debug one.')
 def run(ctx, args):
     if args.phone and args.emulator:
         raise UsageError('pass only one of -p or -e')
     out, project = ctx.out, ctx.project
     kind = kinds.for_project(project)
+    if args.ios or _ios_instead(project, kind, args):
+        return _run_ios(ctx, args, kind)
     adb = dev.Adb(project.root)
     serial = dev.pick(adb, 'phone' if args.phone else 'emulator' if args.emulator else None, args.device)
     env = dict(os.environ, ANDROID_SERIAL=serial)
@@ -116,11 +124,90 @@ def run(ctx, args):
     return {'device': serial, 'model': model, 'package': package, 'variant': variant, 'apk': str(apk)}
 
 
+def _ios_instead(project, kind, args):
+    """A plain `mkit run` of a Flutter app on a Mac, with no Android device
+    ready but an iOS one: run there rather than fail."""
+    if project.kind != 'flutter' or not platforms.can_build_ios() or not kind.ios_dir.is_dir():
+        return False
+    try:
+        listed = dev.Adb(project.root).devices()
+    except MkitError:
+        listed = []
+    if args.device:
+        if any(serial == args.device for serial, _ in listed):
+            return False
+    elif any(state == 'device' for _, state in listed):
+        return False
+    wanted = [d for d in idevice.devices() if d['state'] == 'device']
+    return any(d['id'] == args.device for d in wanted) if args.device else bool(wanted)
+
+
+def _run_ios(ctx, args, kind):
+    out, project = ctx.out, ctx.project
+    platforms.require_mac('running on an iPhone or simulator')
+    kind.require_ios()
+    device = idevice.pick('phone' if args.phone else 'simulator' if args.emulator else None, args.device)
+    simulator = device['type'] == 'simulator'
+    if args.release and simulator:
+        raise UsageError('a simulator runs debug builds only; drop -r, or run on an iPhone with -i -p')
+    if args.logs:
+        out.warn('-l follows Android logcat; on iOS the app log is in flutter run')
+    bundle = kind.ios_bundle_id()
+    env = dict(os.environ)
+    where = f'{device["model"]} ({device["id"]})'
+
+    if args.test:
+        out.line(f'testing on {where}', 'bold')
+        ctx.exit_code = kind.test(device['id'], env)
+        return {'device': device['id'], 'platform': 'ios',
+                'tests': 'passed' if ctx.exit_code == 0 else 'failed'}
+
+    attached = not out.json and sys.stdin.isatty()
+    if not args.install and attached:
+        if args.clean:
+            idevice.uninstall(device, bundle)
+        out.line(f'flutter run on {where}   r hot reload, R hot restart, q quit', 'bold')
+        ctx.exit_code = proc.interactive(
+            [toolchain.tool('flutter'), 'run', '-d', device['id']] + (['--release'] if args.release else []),
+            cwd=project.root, env=env)
+        return {'device': device['id'], 'platform': 'ios', 'flutter_run': True}
+
+    variant = 'debug' if simulator else 'release'
+    out.start(f'{project.name} run', 4 if args.clean else 3, f'{variant} on {device["model"]}')
+    out.step(f'Build {variant} app')
+    if not simulator and not args.release:
+        out.detail('release: a debug Flutter app on an iPhone will not start without flutter attached')
+    app = kind.build_ios_app(env, simulator)
+    out.done(str(app.relative_to(project.root)))
+    if args.clean:
+        out.step('Clean install state')
+        out.done('removed' if idevice.uninstall(device, bundle) else 'nothing installed')
+    out.step('Install')
+    idevice.install(device, app)
+    out.done(bundle)
+    out.step('Launch')
+    idevice.launch(device, bundle)
+    out.done(bundle)
+    out.finish(f'{bundle} running on {device["model"]}')
+    return {'device': device['id'], 'platform': 'ios', 'model': device['model'], 'package': bundle,
+            'variant': variant, 'app': str(app)}
+
+
 @command('devices', 'List attached devices and emulators', risk='read', needs_project=False)
 def devices(ctx, args):
-    adb = dev.Adb(ctx.project.root if ctx.project else None)
-    rows = [{'serial': s, 'state': st, 'type': 'emulator' if dev.is_emulator(s) else 'phone',
-             'model': adb.model(s) if st == 'device' else ''} for s, st in adb.devices()]
+    rows = []
+    try:
+        adb = dev.Adb(ctx.project.root if ctx.project else None)
+        rows = [{'serial': s, 'state': st, 'type': 'emulator' if dev.is_emulator(s) else 'phone',
+                 'model': adb.model(s) if st == 'device' else '', 'platform': 'android'}
+                for s, st in adb.devices()]
+    except MkitError:
+        if not platforms.can_build_ios():
+            raise
+        ctx.out.warn('adb not found, so only iOS devices are listed')
+    if platforms.can_build_ios():
+        rows += [{'serial': d['id'], 'state': d['state'], 'type': d['type'], 'model': d['model'],
+                  'platform': 'ios'} for d in idevice.devices()]
     if not ctx.out.json:
         if rows:
             ctx.out.table([(r['serial'], r['type'], r['state'], r['model']) for r in rows],

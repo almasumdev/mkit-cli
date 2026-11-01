@@ -1,37 +1,50 @@
 """Releasing: deploy, status, promote, rollout, Firestore rules, update doc.
 
-deploy is one pipeline for every app. Each step runs only if this app uses it
-(its table is in mkit.toml) and its credential is present:
+deploy is one pipeline for every app and both stores. Each step runs only if
+this app uses it (its table is in mkit.toml) and its credential is present:
 
-    1 Preflight          tools, JDK, signing, Play access, what will be skipped
+    1 Preflight          tools, JDK, signing, store access, what will be skipped
     2 Snapshot           commit whatever was already uncommitted, on its own
     3 Bump               version name + code, committed on its own
     4 Firestore rules    [firebase] rules = true
-    5 Build              release bundle(s); [hooks] post_build
-    6 Upload             bundle, mapping, what's new -> track, commit
+    5 Build              [play] the release bundle(s), [appstore] the IPA;
+                         [hooks] post_build
+    6 Upload             [play] bundle, mapping, what's new -> track, commit;
+                         [appstore] the IPA -> TestFlight, then What to Test
     7 Update doc         [firebase] update_doc
     8 Notify             [notify.telegram]; [hooks] post_deploy
     9 Push               the snapshot and bump commits, to the branch's upstream
 
-A failure before step 6 commits undoes the bump commit (only if it is still
-HEAD) and nothing ships. After step 6 the build is live, so later failures warn
-and the bump stays: the repo must keep tracking what actually shipped.
+Every store the app has switched on gets the release unless --platform names
+one. Each store's build and upload is a step of its own, so an app on both
+stores runs 11, and every build runs before any upload: an iOS build problem
+stops the release before Play has it, not after. The one exception is signing
+with no --platform named: when this Mac cannot sign for the team, iOS is
+skipped with a warning and Android ships, as it does on a machine without
+Xcode (--strict, or naming the platform, makes it a failure instead).
 
---dry-run does the real build and a real upload into a Play edit, validates
-it, and discards it. No git commits (the version file is put back), no rules,
+A failure before any store accepts the build undoes the bump commit (only if
+it is still HEAD) and nothing ships. Once one store has it the build is live,
+so later failures warn and the bump stays: the repo must keep tracking what
+actually shipped. A TestFlight upload that fails after Play took the build is
+sent again with `mkit testflight upload`.
+
+--dry-run does the real builds, a real upload into a Play edit that is
+validated and discarded, and App Store Connect's own validation of the IPA
+without uploading it. No git commits (the version file is put back), no rules,
 no Firestore write, no message.
 """
 import os
 import re
 
-from .. import hooks, kinds, notify, safety, toolchain
-from ..cloud import auth, firebase, play
+from .. import hooks, kinds, notify, platforms, safety, toolchain
+from ..cloud import appstore, auth, firebase, play
 from ..errors import PARTIAL, MkitError, UsageError
 from ..git import BUMP_PREFIX, Repo
 from ..registry import Arg, command, group
 
 TRACK_CHOICES = ('internal', 'closed', 'open', 'prod')
-STEPS = 9
+LEVELS = ('major', 'minor', 'patch', 'none')
 
 
 def feature_ready(ctx, feature, secret=None, extra=None):
@@ -51,6 +64,11 @@ def skip_or_fail(ctx, step, reason):
         raise MkitError(f'{step}: {reason}', code='STEP_SKIPPED',
                         hint='Without --strict this step is skipped with a warning.')
     ctx.out.skip(step, reason)
+
+
+def _reason(error):
+    """An error as one skip line: what went wrong, then how to fix it."""
+    return f'{error.message.rstrip(".")}. {error.hint}' if error.hint else error.message
 
 
 def parse_percent(text):
@@ -106,38 +124,118 @@ def _notes_written_for_this_release(repo, project):
                          hint="Write this release's changes in store/whatsnew first, or pass "
                               '--same-notes to ship them again on purpose.')
 
-@command('deploy', 'Bump, build and release to a Play track (internal by default)', risk='publish',
-         needs=('play',),
-         args=(Arg('level', 'version bump', kind='positional', nargs='?',
-                   choices=('major', 'minor', 'patch'), default='patch'),
-               Arg('track', 'track to release to', choices=TRACK_CHOICES, default='internal'),
-               Arg('rollout', 'production only: staged rollout percentage, e.g. 20'),
-               Arg('same_notes', 'ship the release note unchanged from the last release', kind='flag')),
+
+def _where(android, ios, track):
+    """What a release reaches: "internal testing", "TestFlight", or both."""
+    return ' and '.join(([play.label(play.track_id(track))] if android else [])
+                        + (['TestFlight'] if ios else []))
+
+
+def _ios_preflight(ctx, kind):
+    """An App Store Connect session for this app, after checking what would
+    otherwise fail only once the IPA is built."""
+    kind.require_ios()
+    toolchain.tool('xcrun')
+    client = appstore.Client(ctx)
+    app = client.app()
+    if not kind.declares_encryption():
+        ctx.out.warn('ios/Runner/Info.plist has no ITSAppUsesNonExemptEncryption, so TestFlight holds '
+                     'the build at "Missing Compliance" until it is answered in App Store Connect')
+    return client, app
+
+
+def _what_to_test(ctx, client, name, code, notes):
+    """The release notes, on the TestFlight build as What to Test. Never fails
+    the release: the build is on App Store Connect by the time this runs."""
+    out = ctx.out
+    if not notes:
+        out.detail('no What to Test notes')
+        return []
+    try:
+        texts = appstore.match_notes(notes, appstore.beta_locales(client))
+        if not texts:
+            out.detail("no what's new file matches a TestFlight language")
+            return []
+        minutes = float(ctx.project.get('appstore.wait_minutes', 10))
+        out.detail(f'waiting for App Store Connect to list build {code} (up to {minutes:g} min)')
+        build = appstore.wait_for_build(client, name, code, minutes)
+        if not build:
+            out.warn(f'build {code} was not listed after {minutes:g} min, so What to Test is not set; '
+                     f'set it later with `mkit testflight notes --build {code}`')
+            ctx.exit_code = PARTIAL
+            return []
+        appstore.set_build_notes(client, build['id'], texts)
+        out.detail(f'What to Test for {len(texts)} language(s)')
+        return sorted(texts)
+    except Exception as e:
+        out.warn(f'What to Test not set: {getattr(e, "message", None) or e}. '
+                 f'Re-run: mkit testflight notes --build {code}')
+        ctx.exit_code = PARTIAL
+        return []
+
+
+@command('deploy', 'Bump, build and release to Play (internal by default) and TestFlight',
+         risk='publish',
+         args=(Arg('level', 'version bump; none ships the version already in the file',
+                   kind='positional', nargs='?', choices=LEVELS, default='patch'),
+               Arg('track', 'Play track to release to', choices=TRACK_CHOICES, default='internal'),
+               Arg('rollout', 'Play production only: staged rollout percentage, e.g. 20'),
+               Arg('same_notes', 'ship the release note unchanged from the last release', kind='flag'),
+               platforms.ARG),
          examples=('mkit deploy', 'mkit deploy minor', 'mkit deploy --dry-run',
-                   'mkit deploy --yes --confirm com.example.app'))
+                   'mkit deploy --platform ios', 'mkit deploy none --platform ios',
+                   'mkit deploy --yes --confirm com.example.app'),
+         description='Releases to every store this app has switched on: [play] to a Play track, '
+                     '[appstore] to TestFlight. --platform android|ios releases to one. iOS builds '
+                     'need macOS with Xcode; on another machine, or a Mac that cannot sign for the '
+                     'team, an app with both stores ships Android and skips iOS with a warning. `none` releases the version already in '
+                     'the file without a bump commit: to send a store the version the other one '
+                     'already has.')
 def deploy(ctx, args):
     out, project = ctx.out, ctx.project
     kind = kinds.for_project(project)
     repo = Repo(project.root)
+    stores = platforms.chosen(project, args.platform)
+    android, ios = 'android' in stores, 'ios' in stores
     rollout = parse_percent(args.rollout)
     if rollout and args.track != 'prod':
         raise UsageError('--rollout only applies to --track prod')
+    if not android and (args.track != 'internal' or rollout):
+        raise UsageError('--track and --rollout are Play settings; an iOS release goes to TestFlight')
+    ios_skipped = None
+    if ios and not platforms.can_build_ios():
+        if not android or ctx.strict:
+            platforms.require_mac('an iOS release')
+        # A machine that cannot build iOS: Android still ships, and the skip
+        # says how to give TestFlight the same version.
+        ios, ios_skipped = False, ('needs macOS with Xcode; give TestFlight this version from a Mac '
+                                   'with `mkit deploy none --platform ios`')
     old_name, old_code = kind.current_version()
-    subtitle = f'{args.level} bump to {play.label(play.track_id(args.track))}' + (' (dry run)' if ctx.dry_run else '')
-    out.start(f'{project.name} deploy', STEPS, subtitle)
+    bump = args.level != 'none'
+    where = _where(android, ios, args.track)
+    subtitle = (f'{args.level} bump to {where}' if bump else f'{where}, no bump') \
+        + (' (dry run)' if ctx.dry_run else '')
+    out.start(f'{project.name} deploy', 7 + 2 * (android + ios), subtitle)
 
     # 1 -------------------------------------------------------------- preflight
     out.step('Preflight')
     if not repo.is_repo():
         raise MkitError(f'{project.root} is not a git repository', code='NO_GIT')
-    ctx.secrets.json(auth.PLAY)  # required: fails now with the exact key to add
-    if not kind.signing_file():
-        raise MkitError('no signing config found (key.properties / keystore.properties)',
-                        code='NO_SIGNING', hint='Put the release keystore config in place, or set '
-                                                'signing under [app] in mkit.toml.')
-    jdk = toolchain.find_jdk(project)
+    if ios_skipped:
+        skip_or_fail(ctx, 'iOS release', ios_skipped)
+    jdk = None
+    if android:
+        ctx.secrets.json(auth.PLAY)  # required: fails now with the exact key to add
+        if not kind.signing_file():
+            raise MkitError('no signing config found (key.properties / keystore.properties)',
+                            code='NO_SIGNING', hint='Put the release keystore config in place, or set '
+                                                    'signing under [app] in mkit.toml.')
+        jdk = toolchain.find_jdk(project)
     if project.kind == 'flutter':
         toolchain.tool('flutter')
+    client = asc_app = None
+    if ios:
+        client, asc_app = _ios_preflight(ctx, kind)
     notes = play.release_notes(project)
     play.check_note_style(notes)
     if notes and not args.same_notes:
@@ -147,12 +245,18 @@ def deploy(ctx, args):
                                     lambda: (bool(project.get('firebase.update_doc')), None))
     tg_ok, tg_why = feature_ready(ctx, 'notify.telegram', 'TELEGRAM')
     hooks.run(ctx, 'pre_deploy', version_name=old_name, version_code=old_code)
-    out.done(f'JDK {toolchain.java_major(jdk)}; {len(notes)} what\'s new locale(s)')
+    out.done('; '.join(([f'JDK {toolchain.java_major(jdk)}'] if jdk else [])
+                       + ([f'App Store Connect: {asc_app["name"]}'] if ios else [])
+                       + [f"{len(notes)} what's new locale(s)"]))
 
-    new_name = kinds.bump_name(old_name, args.level)
-    safety.confirm(ctx, f'Release {project.name} {new_name} ({old_code + 1}) to '
-                        f'{play.label(play.track_id(args.track))}',
-                   [f'package {project.package}', f'from {old_name} ({old_code})'])
+    if bump:
+        new_name, new_code = kinds.bump_name(old_name, args.level), old_code + 1
+    else:
+        new_name, new_code = old_name, old_code
+    safety.confirm(ctx, f'Release {project.name} {new_name} ({new_code}) to {where}',
+                   [f'package {project.package}']
+                   + ([f'bundle id {asc_app["bundleId"]}'] if ios else [])
+                   + [f'from {old_name} ({old_code})' if bump else 'no version bump'])
 
     # 2-3 ----------------------------------------------------------- git + bump
     out.step('Snapshot pending changes')
@@ -165,17 +269,24 @@ def deploy(ctx, args):
     out.step('Bump version')
     version_file = kind.version.path
     original = version_file.read_bytes()
-    _, _, name, code = kind.bump(args.level)
     bump_head = None
-    if not ctx.dry_run:
-        bump_head = repo.commit_files([version_file], f'{BUMP_PREFIX}{name} (versionCode {code})')
-    out.done(f'{old_name} ({old_code}) -> {name} ({code})')
+    if bump:
+        _, _, name, code = kind.bump(args.level)
+        if not ctx.dry_run:
+            bump_head = repo.commit_files([version_file], f'{BUMP_PREFIX}{name} (versionCode {code})')
+        out.done(f'{old_name} ({old_code}) -> {name} ({code})')
+    else:
+        name, code = old_name, old_code
+        out.done(f'kept {name} ({code})')
 
     version = f'{name} ({code})'
     result = {'from': {'versionName': old_name, 'versionCode': old_code},
-              'versionName': name, 'versionCode': code, 'track': play.track_id(args.track),
+              'versionName': name, 'versionCode': code,
+              'track': play.track_id(args.track) if android else 'testflight',
+              'platforms': (['android'] if android else []) + (['ios'] if ios else []),
               'dry_run': ctx.dry_run}
     stage = 'preflight'
+    shipped = []  # the stores that have accepted this build
     try:
         # 4 ---------------------------------------------------------- rules
         stage = 'Firestore rules'
@@ -189,26 +300,77 @@ def deploy(ctx, args):
             skip_or_fail(ctx, 'Firestore rules', rules_why)
         out.done()
 
-        # 5 ---------------------------------------------------------- build
-        stage = 'the build'
-        out.step('Build release bundle')
-        env = dict(os.environ, JAVA_HOME=jdk)
-        built = kind.bundle(env)
-        hooks.run(ctx, 'post_build', version_name=name, version_code=code)
-        out.done(', '.join(f'{m.label} {m.aab.stat().st_size / 1_000_000:.1f} MB' for m in built))
+        # 5 ---------------------------------------------------------- builds, all before any upload
+        if android:
+            stage = 'the build'
+            out.step('Build release bundle')
+            built = kind.bundle(dict(os.environ, JAVA_HOME=jdk))
+            if not ios:
+                hooks.run(ctx, 'post_build', version_name=name, version_code=code)
+            out.done(', '.join(f'{m.label} {m.aab.stat().st_size / 1_000_000:.1f} MB' for m in built))
+        if ios:
+            stage = 'the iOS build'
+            out.step('Build iOS app')
+            try:
+                ipa = kind.build_ipa(dict(os.environ))
+                if ipa is None:
+                    out.detail('flutter could not sign the IPA; exporting with the App Store Connect key')
+                    ipa = appstore.export_ipa(ctx, kind)
+            except MkitError as e:
+                # The iOS build failed (most often: this Mac cannot sign). Android
+                # still ships, as it does off a Mac; an iOS-only deploy, or
+                # --strict, makes it fatal.
+                if not android or ctx.strict:
+                    raise
+                ios, ipa = False, None
+                result['platforms'] = ['android']
+                out.total -= 1  # no TestFlight upload step
+                out.skip('iOS release', f'{e.message} {e.hint} Then give TestFlight this version '
+                                        'with `mkit deploy none --platform ios`.')
+            hooks.run(ctx, 'post_build', version_name=name, version_code=code)
+            out.done(f'{ipa.name} {ipa.stat().st_size / 1_000_000:.1f} MB' if ipa else 'skipped')
 
-        # 6 ---------------------------------------------------------- upload
-        stage = 'the Play upload'
-        out.step(f'Upload to Play ({play.label(play.track_id(args.track))})')
-        uploads = play.upload_release(ctx, kind, args.track, notes=notes, dry_run=ctx.dry_run,
-                                      rollout=rollout, release_name=name)
-        result['uploads'] = uploads
-        out.done(('validated, discarded: ' if ctx.dry_run else '')
-                 + ', '.join(f'{u["module"]} {u["versionCode"]}' for u in uploads))
+        # 6 ---------------------------------------------------------- uploads
+        if android:
+            stage = 'the Play upload'
+            out.step(f'Upload to Play ({play.label(play.track_id(args.track))})')
+            uploads = play.upload_release(ctx, kind, args.track, notes=notes, dry_run=ctx.dry_run,
+                                          rollout=rollout, release_name=name)
+            result['uploads'] = uploads
+            if not ctx.dry_run:
+                shipped.append('android')
+            out.done(('validated, discarded: ' if ctx.dry_run else '')
+                     + ', '.join(f'{u["module"]} {u["versionCode"]}' for u in uploads))
+        if ios:
+            stage = 'the TestFlight upload'
+            out.step('Upload to TestFlight')
+            result['testflight'] = {'versionName': name, 'build': str(code)}
+            try:
+                if ctx.dry_run:
+                    appstore.altool(ctx, 'validate', ipa, code)
+                    result['testflight']['validated'] = True
+                    out.done('validated by App Store Connect, not uploaded')
+                else:
+                    sent = appstore.altool(ctx, 'upload', ipa, code)
+                    shipped.append('ios')
+                    result['testflight']['delivery'] = sent['delivery']
+                    result['testflight']['whatToTest'] = _what_to_test(ctx, client, name, code, notes)
+                    out.done(f'build {code} sent; testers get it once Apple has processed it')
+            except Exception as e:
+                if not shipped:
+                    raise
+                message = getattr(e, 'message', None) or str(e)
+                out.warn(f'TestFlight upload failed: {message}. Play has {version}; send the same '
+                         'build with `mkit testflight upload`')
+                result['testflight']['error'] = message
+                ctx.exit_code = PARTIAL
+                out.done()
     except BaseException as error:
-        # BaseException: Ctrl+C during the build must undo the bump too.
+        # BaseException: Ctrl+C during a build must undo the bump too.
         if ctx.dry_run:
             version_file.write_bytes(original)
+        elif shipped:
+            raise  # live on a store: the bump is what shipped and stays
         elif bump_head and repo.undo(bump_head):
             out.warn('version bump commit undone; nothing was released')
         if not ctx.dry_run and isinstance(error, Exception):
@@ -224,7 +386,8 @@ def deploy(ctx, args):
             out.step(step)
             out.detail('dry run: not done')
             out.done()
-        out.finish(f'{version} validated on Play; nothing committed or released')
+        checked = ' and '.join((['Play'] if android else []) + (['App Store Connect'] if ios else []))
+        out.finish(f'{version} validated on {checked}; nothing committed or released')
         return result
 
     # 7-8: the build is live. Failures from here on warn; the bump stays.
@@ -234,6 +397,7 @@ def deploy(ctx, args):
     # something that no longer decides whether the release happened. A dropped
     # connection to Firestore did exactly that once, and printed a traceback
     # calling itself a bug in mkit.
+    reached = _where('android' in shipped, 'ios' in shipped, args.track)
     out.step('Publish update doc')
     try:
         if doc_ok:
@@ -252,10 +416,12 @@ def deploy(ctx, args):
         # Both links on an internal release: testers open the first, and the
         # second is where it lands once promoted.
         sent = notify.send(ctx, notify.message(
-            ctx, version, f'Released to {play.label(play.track_id(args.track))}',
+            ctx, version, f'Released to {reached}',
             [('Branch', repo.branch()), ('Commit', repo.head()),
-             ('Internal test', project.get('play.internal_testing_url') if args.track == 'internal' else None),
-             ('Play Store', _listing_url(ctx))]))
+             ('Internal test', project.get('play.internal_testing_url')
+              if android and args.track == 'internal' else None),
+             ('Play Store', _listing_url(ctx) if android else None),
+             ('TestFlight', f'build {code}' if 'ios' in shipped else None)]))
         result['notified'] = sent
     elif tg_why:
         skip_or_fail(ctx, 'Notify', tg_why)
@@ -287,55 +453,174 @@ def deploy(ctx, args):
 
     if out.skipped and not ctx.exit_code:
         ctx.exit_code = PARTIAL
-    out.finish(f'Released {version} to {play.label(play.track_id(args.track))}')
+    out.finish(f'Released {version} to {reached}')
     if not result.get('pushed'):
         out.line('Not pushed: git push', 'dim')
     return result
 
 
-@command('status', 'What every Play track holds (versions, rollout, notes)', risk='read', needs=('play',))
+@command('status', 'What every Play track, TestFlight and the App Store hold', risk='read',
+         args=(platforms.ARG,), examples=('mkit status', 'mkit status --platform ios'))
 def status(ctx, args):
-    rows = play.status(ctx)
-    if not ctx.out.json:
-        ctx.out.table([(r['track'], r['status'], ', '.join(r['versionCodes']) or '-', r['name'] or '',
+    out = ctx.out
+    targets = platforms.chosen(ctx.project, args.platform)
+    result = {}
+    if 'android' in targets:
+        rows = play.status(ctx)
+        if not out.json:
+            if len(targets) > 1:
+                out.heading('Google Play')
+            out.table([(r['track'], r['status'], ', '.join(r['versionCodes']) or '-', r['name'] or '',
                         f'{r["userFraction"] * 100:g}%' if r['userFraction'] else '',
                         f'{r["notes"]} notes' if r['notes'] else '') for r in rows],
                       ('track', 'status', 'versionCode', 'name', 'rollout', "what's new"))
-    return {'tracks': rows}
+        result['tracks'] = rows
+    if 'ios' in targets:
+        try:
+            data = appstore.status(appstore.Client(ctx))
+        except MkitError as e:
+            # Play's tracks still show when App Store Connect cannot be read.
+            if 'android' not in targets or ctx.strict:
+                raise
+            out.skip('App Store', _reason(e))
+            return result
+        if not out.json:
+            out.heading(f'App Store   {data["app"]["bundleId"]}')
+            rows = [('TestFlight', b['version'] or '?', b['build'], b['state'] + (' (expired)' if b['expired'] else ''),
+                     (b['uploaded'] or '')[:10]) for b in data['testflight']]
+            rows += [('App Store', v['version'], v['build'] or '-', v['state'], (v['created'] or '')[:10])
+                     for v in data['versions']]
+            out.table(rows or [('-', '', '', 'nothing uploaded yet', '')],
+                      ('where', 'version', 'build', 'state', 'date'))
+        result['appstore'] = data
+    return result
 
 
-@command('promote', 'Move a tested release to another track, keeping its notes and name',
-         risk='publish', needs=('play',),
+@command('promote', 'Move a tested release on: to another Play track, or TestFlight to App Store review',
+         risk='publish',
          args=(Arg('to', 'destination track', kind='positional', nargs='?', choices=TRACK_CHOICES,
                    default='prod'),
                Arg('from', 'source track', choices=TRACK_CHOICES, default='internal'),
-               Arg('rollout', 'production only: staged rollout percentage, e.g. 20')),
-         examples=('mkit promote', 'mkit promote closed', 'mkit promote prod --from closed --rollout 20'))
+               Arg('rollout', 'Play production only: staged rollout percentage, e.g. 20'),
+               Arg('build', 'iOS: the TestFlight build number to submit (default: the newest processed one)',
+                   type=int),
+               platforms.ARG),
+         examples=('mkit promote', 'mkit promote closed', 'mkit promote prod --from closed --rollout 20',
+                   'mkit promote --platform ios', 'mkit promote --platform ios --build 104'),
+         description='Play: points the destination track at what the source track holds, with its '
+                     'release name and notes. iOS (prod only): makes or reuses the App Store version '
+                     'for the build, attaches it, writes What\'s New from what its TestFlight testers '
+                     'were told, and submits it for review; [appstore] release says whether it goes '
+                     'live when approved (after_approval, the default) or by hand (manual).')
 def promote(ctx, args):
-    out = ctx.out
+    out, project = ctx.out, ctx.project
     source = getattr(args, 'from')
     rollout = parse_percent(args.rollout)
     if rollout and args.to != 'prod':
         raise UsageError('--rollout only applies when promoting to prod')
-    kind = kinds.for_project(ctx.project)
+    targets = platforms.chosen(project, args.platform)
+    android, ios = 'android' in targets, 'ios' in targets
+    ios_note = None
+    if ios and (args.to != 'prod' or source != 'internal'):
+        if not android or args.platform == 'ios':
+            raise UsageError('an iOS build goes one way, from TestFlight to App Store review: '
+                             'mkit promote --platform ios')
+        ios, ios_note = False, f'{play.label(play.track_id(args.to))} is a Play track; iOS left as it is'
+    if ios and rollout and not android:
+        raise UsageError('--rollout is for Play; the App Store has no percentage rollout')
+    if args.build is not None and not ios:
+        raise UsageError('--build picks an iOS build, and this promote has no iOS part')
+    kind = kinds.for_project(project)
     src, dst = play.label(play.track_id(source)), play.label(play.track_id(args.to))
-    safety.confirm(ctx, f'Promote {ctx.project.name} from {src} to {dst}'
-                        + (f' at {rollout * 100:g}%' if rollout else ''))
-    out.start(f'{ctx.project.name} promote', 2, f'{src} to {dst}' + (' (dry run)' if ctx.dry_run else ''))
-    out.step(f'Promote from {src}')
-    moved = play.promote(ctx, kind, source, args.to, rollout, ctx.dry_run)
-    codes = ', '.join(c for m in moved for c in m['versionCodes'])
-    version = version_label(kind, moved)
-    out.done(version)
+    client = build = plan = ios_skipped = None
+    if ios:
+        # What can be done is done: when iOS has nothing to submit, or App Store Connect refuses,
+        # Play still moves on and iOS is skipped with the reason. Only --strict, or a promote with
+        # no Play part, makes it fatal.
+        try:
+            client = appstore.Client(ctx)
+            build = appstore.find_build(client, args.build)
+            plan = appstore.plan_submission(client, build)
+            release = appstore.release_type(project)
+        except MkitError as e:
+            if not android or ctx.strict:
+                raise
+            ios, ios_skipped = False, _reason(e)
+    ios_label = f'{plan["version"]} ({build["build"]})' if ios else ''
+
+    action = (f'Promote {project.name} from {src} to {dst}' + (f' at {rollout * 100:g}%' if rollout else '')
+              if android else f'Promote {project.name}:')
+    changes = []
+    if ios:
+        action += f'{" and" if android else ""} submit {ios_label} for App Store review'
+        changes = [f'bundle id {client.app()["bundleId"]}',
+                   f'App Store version {plan["version"]}: '
+                   + (f'reused ({plan["reuse"]["state"]})' if plan['reuse'] else 'new'),
+                   'goes live ' + ('when Apple approves it' if release == 'AFTER_APPROVAL'
+                                   else 'when released by hand in App Store Connect')]
+    safety.confirm(ctx, action, changes)
+    subtitle = ' and '.join(([f'{src} to {dst}'] if android else [])
+                            + (['TestFlight to App Store review'] if ios else []))
+    out.start(f'{project.name} promote', 1 + android + ios, subtitle + (' (dry run)' if ctx.dry_run else ''))
+    result = {'promoted': [], 'dry_run': ctx.dry_run}
+    labels, codes = [], []
+    if android:
+        out.step(f'Promote from {src}')
+        if ios_note:
+            out.detail(ios_note)
+        if ios_skipped:
+            out.skip('App Store review', ios_skipped)
+        try:
+            moved = play.promote(ctx, kind, source, args.to, rollout, ctx.dry_run)
+        except MkitError as e:
+            if not ios or ctx.strict:
+                raise
+            android, moved = False, None
+            out.skip(f'Promote from {src}', _reason(e))
+        if moved is not None:
+            codes += [c for m in moved for c in m['versionCodes']]
+            version = version_label(kind, moved)
+            labels.append(version)
+            result['promoted'] = moved
+        out.done(version if android else 'skipped')
+    if ios:
+        out.step('Submit for App Store review')
+        if rollout:
+            out.detail('--rollout is for Play; the App Store releases to everyone')
+        try:
+            tested = appstore.build_notes(client, build['id'])
+            notes = [{'language': locale, 'text': text} for locale, text in tested.items() if text]
+            if not notes:
+                notes = play.release_notes(project)
+                if notes:
+                    out.warn("the TestFlight build has no What to Test, so What's New comes from the "
+                             'whatsnew files in this checkout')
+            result['appstore'] = dict(appstore.submit(client, plan, notes, release, ctx.dry_run),
+                                      dry_run=ctx.dry_run)
+        except MkitError as e:
+            if not android or ctx.strict:
+                raise
+            ios = False
+            out.skip('App Store review', _reason(e))
+        if ios:
+            codes.append(str(build['build']))
+            labels.append(ios_label)
+        out.done(ios_label if ios else 'skipped')
     out.step('Notify')
     if not ctx.dry_run:
-        notify.send(ctx, notify.message(ctx, version, f'Promoted to {dst} from {src}'
-                                        + (f', {rollout * 100:g}% rollout' if rollout else ''),
-                                        [('Play Store', _listing_url(ctx) if args.to == 'prod' else None)]))
-        hooks.run(ctx, 'post_promote', version_code=codes)
+        headline = ' and '.join(([f'Promoted to {dst} from {src}'
+                                  + (f', {rollout * 100:g}% rollout' if rollout else '')] if android else [])
+                                + ([f'{ios_label} submitted for App Store review'] if ios else []))
+        notify.send(ctx, notify.message(ctx, labels[0], headline,
+                                        [('Play Store', _listing_url(ctx) if android and args.to == 'prod' else None)]))
+        hooks.run(ctx, 'post_promote', version_code=', '.join(codes))
     out.done()
-    out.finish(f'{version} {"validated for" if ctx.dry_run else "live on"} {dst}')
-    return {'promoted': moved, 'dry_run': ctx.dry_run}
+    finished = ([f'{labels[0]} {"validated for" if ctx.dry_run else "live on"} {dst}'] if android else []) \
+        + ([f'{ios_label} {"ready to submit" if ctx.dry_run else "in App Store review"}'] if ios else [])
+    if out.skipped and not ctx.exit_code:
+        ctx.exit_code = PARTIAL
+    out.finish('; '.join(finished))
+    return result
 
 
 @command('rollout', 'Change a staged production rollout: a percentage, halt, resume or complete',

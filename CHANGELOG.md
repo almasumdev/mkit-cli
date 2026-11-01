@@ -7,6 +7,54 @@ it rather than doing the wrong thing.
 
 ## Unreleased
 
+**iOS, for Flutter apps.** This is the first public release with the App Store
+in it. `[appstore]` in `mkit.toml` switches it on, beside or instead of `[play]`,
+with one App Store Connect team API key for every app (`APP_STORE_CONNECT` in
+`~/.mkit/.env`: `key_id`, `issuer_id`, `private_key`).
+
+- `mkit deploy` releases to every store the app has switched on: Play as before,
+  and TestFlight, with the what's new files set as What to Test. Every build runs
+  before any upload, and the version bump is undone only while no store has the
+  build. `--platform android|ios` releases to one store; `--dry-run` has App Store
+  Connect validate the IPA without uploading it.
+- `mkit deploy none` releases the version already in the file with no bump, to
+  give one store the version the other already has.
+- `mkit promote --platform ios` sends the newest processed TestFlight build (or
+  `--build N`) to App Store review and writes What's New from what its testers
+  were told. `[appstore] release = "manual"` holds the approved version for you to
+  release by hand.
+- `mkit status`, `mkit reviews list` and `mkit reviews reply` cover the App Store;
+  every review now carries `store`.
+- `mkit testflight builds`, `upload` and `notes`.
+- `mkit run -i` runs the app on an iPhone (`-p`) or a booted simulator (`-e`).
+  `mkit devices` lists iOS devices, and every row carries `platform`.
+- `mkit doctor` checks the App Store Connect key, Xcode, the bundle id and team,
+  and export compliance. `mkit manual` lists what only App Store Connect can do.
+- On a Mac with no distribution certificate, mkit exports the archive itself with
+  the App Store Connect key, so Xcode can use a cloud-managed certificate. When
+  nothing may sign, deploy fails with `SIGNING`, Xcode's reasons and the ways to
+  fix it.
+
+**One store failing no longer stops the other.** When part of a command cannot
+run, the rest goes ahead and that part is skipped with its reason (exit 7): a
+failed iOS build still ships Android, nothing on TestFlight still promotes Play,
+and `mkit status` still shows Play when App Store Connect cannot be read. Only
+`--strict`, or a run left with nothing it can do, fails.
+
+**Store art.** A pop page can stand on a photo: `photo` with `photo_tint` and
+`photo_fade` on the hero, `photo_screen` to key the app's capture onto a phone's
+green screen, photos on the feature graphic, and `shots = []` for a hero with no
+phones. New `waves`, `radar`, `signals` and `contour` ornaments, plus `mascot_size`
+and `mirror_pills`. The logo and name stay left to right on right-to-left pages.
+
+**Prices.** `[pricing] ending = "99"` prices every region at its nearest 99 price,
+and `"49/99"` also allows 49; rate-priced regions follow it too. Regions you do
+not list keep their live prices, and `products plan` warns when Play prices
+regions at a newer regions version than your file's.
+
+**Fixes.** `mkit listing pull --out` creates the folder it names. `mkit self
+status` no longer crashes on a branch that was never pushed.
+
 ## 0.5.0 — 2026-10-23
 
 **An app can keep its own version of any guide.** A file named like the guide

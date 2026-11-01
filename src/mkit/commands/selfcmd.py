@@ -82,6 +82,21 @@ def _git(repo, *args, check=True):
     return proc.run([tool('git'), *args], cwd=repo, check=check).strip()
 
 
+def _upstream(repo):
+    """The branch's upstream ("origin/main"), or None for a branch never pushed."""
+    try:
+        return _git(repo, 'rev-parse', '--abbrev-ref', '@{u}') or None
+    except MkitError:
+        return None
+
+
+def _count(repo, span):
+    """Commits in a rev-list span, or 0 when git cannot say. git's error text
+    comes back in the output (no upstream on a new branch), not as a number."""
+    text = _git(repo, 'rev-list', '--count', span, check=False)
+    return int(text) if text.isdigit() else 0
+
+
 @command('self status', "The engine's version, how it was installed, and whether a newer one exists",
          risk='read', needs_project=False)
 def self_status(ctx, args):
@@ -94,8 +109,9 @@ def self_status(ctx, args):
                     commit=_git(repo, 'rev-parse', '--short', 'HEAD'),
                     tag=_git(repo, 'describe', '--tags', '--abbrev=0', check=False) or None,
                     dirty=bool(_git(repo, 'status', '--porcelain')),
-                    behind=int(_git(repo, 'rev-list', '--count', 'HEAD..@{u}', check=False) or 0),
-                    ahead=int(_git(repo, 'rev-list', '--count', '@{u}..HEAD', check=False) or 0))
+                    upstream=_upstream(repo),
+                    behind=_count(repo, 'HEAD..@{u}'),
+                    ahead=_count(repo, '@{u}..HEAD'))
     else:
         latest = latest_on_pypi()
         info.update(latest=latest, outdated=bool(latest and _newer(latest, __version__)),
@@ -107,7 +123,9 @@ def self_status(ctx, args):
             out.line(f'mkit {__version__}   {info["repo"]}', 'bold')
             out.line(f'  {info["branch"]} {info["commit"]}   last tag {info["tag"] or "none"}'
                      + ('   uncommitted changes' if info['dirty'] else ''))
-            if info['behind']:
+            if not info['upstream']:
+                out.line(f'  {info["branch"]} has no upstream branch, so updates cannot be checked', 'yellow')
+            elif info['behind']:
                 out.line(f'  {info["behind"]} commit(s) behind; run `mkit self update`', 'yellow')
             elif info['ahead']:
                 out.line(f'  {info["ahead"]} commit(s) not pushed', 'yellow')

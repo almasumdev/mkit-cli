@@ -138,7 +138,7 @@ def test_init_leaves_an_env_skeleton(capsys, tmp_path):
     env = (root / '.env').read_text()
     assert 'MKIT_PLAY_SERVICE_ACCOUNT_JSON_BASE64' in env
     # Commented out, so a half-filled .env never looks like a configured one.
-    assert env.count('\n# MKIT_') == 3
+    assert env.count('\n# MKIT_') == 4
 
 
 def test_init_never_overwrites_a_real_env(capsys, tmp_path):
@@ -188,6 +188,23 @@ def test_self_status_offline_is_not_an_error(capsys, monkeypatch):
     monkeypatch.setattr(selfcmd, 'latest_on_pypi', lambda timeout=4: None)
     code, data = run(capsys, 'self', 'status')
     assert code == 0 and data['result']['outdated'] is False
+
+
+def test_self_status_on_a_branch_never_pushed(capsys, monkeypatch, tmp_path):
+    """git answers "no upstream configured" in the output it was asked to count,
+    and that used to crash self status on every new branch."""
+    import subprocess
+    from mkit.commands import selfcmd
+    repo = tmp_path / 'engine'
+    repo.mkdir()
+    for args in (('init', '-q', '-b', 'feature'), ('-c', 'user.email=t@t', '-c', 'user.name=t',
+                                                    'commit', '-q', '--allow-empty', '-m', 'x')):
+        subprocess.run(['git', *args], cwd=repo, check=True, capture_output=True)
+    monkeypatch.setattr(selfcmd, 'engine_repo', lambda: repo)
+    code, data = run(capsys, 'self', 'status')
+    assert code == 0, data
+    assert data['result']['upstream'] is None
+    assert data['result']['behind'] == 0 and data['result']['ahead'] == 0
 
 
 def test_init_dry_run_writes_nothing(capsys, tmp_path):
