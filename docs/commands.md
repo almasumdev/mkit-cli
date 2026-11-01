@@ -935,7 +935,7 @@ mkit guide [name] [--raw]
 
 | Argument | What |
 |---|---|
-| `name` | which guide; leave it out for the list (one of about, review, update, aso, support, ui, store, art, news) |
+| `name` | which guide; leave it out for the list (one of about, review, pro, update, aso, support, ui, store, art, news) |
 | `--raw` | the guide as written, placeholders and all |
 
 Examples:

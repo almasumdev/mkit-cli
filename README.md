@@ -141,6 +141,7 @@ with your studio's details:
 mkit guide              # the list
 mkit guide about        # the About screen, with your email, developer page, links
 mkit guide review       # when to ask for a rating, and what Play forbids around it
+mkit guide pro          # asking free users to get Pro, without annoying them
 ```
 
 Set your details once in `~/.mkit/config.toml` — `[studio]` for the facts,
@@ -169,6 +170,7 @@ and what an agent must never do.
 | [docs/config.md](https://github.com/almasumdev/mkit-cli/blob/main/docs/config.md) | `mkit.toml`, the App Store settings, the store and keyword files, credentials |
 | [docs/about-screen.md](https://github.com/almasumdev/mkit-cli/blob/main/docs/about-screen.md) | the About screen: its parts, words, marks and behaviour (`mkit guide about`) |
 | [docs/in-app-review.md](https://github.com/almasumdev/mkit-cli/blob/main/docs/in-app-review.md) | asking for a rating: when, where, and the rules Play enforces (`mkit guide review`) |
+| [docs/pro-ask.md](https://github.com/almasumdev/mkit-cli/blob/main/docs/pro-ask.md) | asking free users to get Pro: when, how often, what it says (`mkit guide pro`) |
 | [docs/aso.md](https://github.com/almasumdev/mkit-cli/blob/main/docs/aso.md) | being found on Play: the indexed fields, winnable keywords, the title |
 | [docs/support-replies.md](https://github.com/almasumdev/mkit-cli/blob/main/docs/support-replies.md) | answering users by email |
 | [docs/app-ui.md](https://github.com/almasumdev/mkit-cli/blob/main/docs/app-ui.md) | how an app is organised: colours, Pro, pickers, Settings |

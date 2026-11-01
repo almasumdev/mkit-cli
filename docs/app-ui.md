@@ -83,6 +83,8 @@ crown, drawn, in one gold.**
   tiles, it sits on the row's usual tile in the tile's glyph colour, so it
   lines up with the rest.
 
+When and how an app asks free users to get Pro: `mkit guide pro`.
+
 ## Settings
 
 - **Groups under section headers.** Rows that belong together form a group;

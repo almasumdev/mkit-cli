@@ -40,6 +40,7 @@ from . import config
 GUIDES = {
     'about': ('about-screen.md', 'the About screen: its parts, words, marks and behaviour'),
     'review': ('in-app-review.md', 'asking for a rating: when, where, and the rules Play enforces'),
+    'pro': ('pro-ask.md', 'asking free users to get Pro: when, how often, what it says'),
     'update': ('in-app-update.md', 'checking for updates: Play decides, your policy says how hard to ask'),
     'aso': ('aso.md', 'being found on Play: the indexed fields, winnable keywords, the title'),
     'support': ('support-replies.md', 'answering users by email: plain text, every point, the sign-off'),

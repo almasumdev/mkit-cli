@@ -185,6 +185,7 @@ it takes:
 - any dialog, sheet or keyboard of the app's own is open, or a task is mid-flight
 - the app updated in the last 24 hours
 - the user already rated, opted out, or was sent to the listing by a Rate row
+- anything else has already asked this session (`mkit guide pro`)
 
 **Thresholds**, all tunable from Remote Config, all with compiled defaults:
 

@@ -60,6 +60,7 @@ packages = ["src/mkit"]
 "docs/aso.md" = "mkit/_guides/aso.md"
 "docs/support-replies.md" = "mkit/_guides/support-replies.md"
 "docs/app-ui.md" = "mkit/_guides/app-ui.md"
+"docs/pro-ask.md" = "mkit/_guides/pro-ask.md"
 "docs/store.md" = "mkit/_guides/store.md"
 "docs/store-art.md" = "mkit/_guides/store-art.md"
 "docs/news-topics.md" = "mkit/_guides/news-topics.md"

@@ -52,6 +52,11 @@ and `"49/99"` also allows 49; rate-priced regions follow it too. Regions you do
 not list keep their live prices, and `products plan` warns when Play prices
 regions at a newer regions version than your file's.
 
+**A guide for asking people to get Pro.** `mkit guide pro` covers the occasional
+dialog that explains Pro's benefits to free users: when it may appear, how often,
+what it says and in what order, the store rules on prices and trials, and the ways
+out, `Not now` and `Don't ask again`.
+
 **Fixes.** `mkit listing pull --out` creates the folder it names. `mkit self
 status` no longer crashes on a branch that was never pushed.
 
