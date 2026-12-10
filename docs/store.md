@@ -124,6 +124,15 @@ an explicit go:
 | `mkit products plan` | `mkit products apply` |
 | `mkit datasafety check` | `mkit datasafety apply` |
 
+### Hold a change before review
+
+`mkit listing apply --hold-review` (also `mkit promote --hold-review` and
+`mkit deploy --hold-review`) commits the Play edit without sending it for
+review. The output says "held: not sent for review". Open Play Console >
+Publishing overview and press Send changes for review when you are ready.
+To make it the default for an app, set `[play] hold_review = true` in
+mkit.toml.
+
 ## The app's own guide
 
 `store/README.md` holds what is particular to the app: the facts its listing

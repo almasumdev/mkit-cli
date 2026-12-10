@@ -163,6 +163,21 @@ def test_promote_with_rollout_and_dry_run(tmp_path, monkeypatch):
                                                   'userFraction': 0.2}
 
 
+
+def test_a_staged_promote_keeps_the_release_everyone_else_gets(tmp_path, monkeypatch):
+    # Alone on the track, Play gives a staged release to everyone (2026-11-03,
+    # BLE Monitor 2.2.0 went to 100% when 20% was asked for).
+    fake = FakePlay({'internal': [{'versionCodes': ['7'], 'status': 'completed'}],
+                     'production': [{'versionCodes': ['6'], 'status': 'completed', 'name': '1.0.5'}]})
+    ctx, p = _ctx(tmp_path, fake, monkeypatch)
+    play.promote(ctx, kinds.for_project(p), 'internal', 'prod', rollout=0.2)
+    assert fake.tracks_state['production'] == [
+        {'versionCodes': ['6'], 'status': 'completed', 'name': '1.0.5'},
+        {'versionCodes': ['7'], 'status': 'inProgress', 'userFraction': 0.2}]
+    # A full promote still replaces the track.
+    play.promote(ctx, kinds.for_project(p), 'internal', 'prod')
+    assert [r['status'] for r in fake.tracks_state['production']] == ['completed']
+
 def test_edit_play_will_not_send_for_review_is_saved_for_console(tmp_path, monkeypatch):
     fake = FakePlay({'internal': [{'versionCodes': ['7'], 'status': 'completed'}], 'production': []},
                     manual_review=True)
@@ -180,6 +195,50 @@ def test_edit_keeps_in_review_guard_when_saved_for_console(tmp_path, monkeypatch
         edit.finish(False, in_review='error')
     assert fake.commit_kwargs == {'changesInReviewBehavior': 'ERROR_IF_IN_REVIEW',
                                   'changesNotSentForReview': True}
+
+
+def test_hold_review_commits_without_sending_for_review(tmp_path, monkeypatch):
+    fake = FakePlay({'internal': [{'versionCodes': ['7'], 'status': 'completed'}], 'production': []})
+    ctx, p = _ctx(tmp_path, fake, monkeypatch)
+    ctx.hold_review = True
+    play.promote(ctx, kinds.for_project(p), 'internal', 'prod')
+    assert fake.commit_kwargs == {'changesNotSentForReview': True}
+    assert fake.tracks_state['production'][0]['versionCodes'] == ['7']
+    assert any(w.startswith('held: not sent for review') for w in ctx.out.warnings)
+
+
+def test_hold_review_reaches_finish_and_keeps_the_in_review_guard(tmp_path, monkeypatch):
+    fake = FakePlay()
+    ctx, _ = _ctx(tmp_path, fake, monkeypatch)
+    ctx.hold_review = True
+    with play.Edit(ctx) as edit:
+        edit.finish(False, in_review='error')
+    assert fake.commit_kwargs == {'changesInReviewBehavior': 'ERROR_IF_IN_REVIEW',
+                                  'changesNotSentForReview': True}
+
+
+def test_hold_review_can_come_from_mkit_toml(tmp_path, monkeypatch):
+    fake = FakePlay({'internal': [{'versionCodes': ['7'], 'status': 'completed'}], 'production': []})
+    ctx, p = _ctx(tmp_path, fake, monkeypatch)
+    ctx.project.data['play'] = {'hold_review': True}
+    play.promote(ctx, kinds.for_project(p), 'internal', 'prod')
+    assert fake.commit_kwargs == {'changesNotSentForReview': True}
+
+
+def test_without_hold_review_the_commit_is_plain(tmp_path, monkeypatch):
+    fake = FakePlay({'internal': [{'versionCodes': ['7'], 'status': 'completed'}], 'production': []})
+    ctx, p = _ctx(tmp_path, fake, monkeypatch)
+    play.promote(ctx, kinds.for_project(p), 'internal', 'prod')
+    assert fake.commit_kwargs == {}
+    assert not any('held' in w for w in ctx.out.warnings)
+
+
+def test_hold_review_flag_is_global():
+    parser = cli.build_parser()
+    for argv in (['--hold-review', 'promote'], ['promote', '--hold-review'],
+                 ['listing', 'apply', '--hold-review']):
+        assert parser.parse_args(argv).hold_review is True
+    assert parser.parse_args(['promote']).hold_review is False
 
 
 def test_promote_nothing_is_not_found(tmp_path, monkeypatch):

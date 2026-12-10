@@ -48,9 +48,33 @@ def _show(out, changes):
         if c['kind'] == 'offer':
             detail = _offer_detail(c)
         elif c['kind'] == 'trial':
-            detail = {'create': f'free for {c["trial"]}, then activate',
-                      'update': f'length {c.get("from")} -> {c["trial"]}',
-                      'activate': f'state {c.get("state")} -> ACTIVE'}[c['action']]
+            if c['action'] == 'update':
+                parts = []
+                if c.get('from') != c['trial']:
+                    parts.append(f'length {c.get("from")} -> {c["trial"]}')
+                if c.get('regions_added'):
+                    parts.append(f'reach {len(c["regions_added"])} more regions')
+                detail = ', '.join(parts)
+            else:
+                detail = {'create': f'free for {c["trial"]}, then activate',
+                          'activate': f'state {c.get("state")} -> ACTIVE'}[c['action']]
+        elif c['kind'] == 'subscription' and c['action'] == 'create':
+            detail = 'base plans ' + ', '.join(c['base_plans'])
+        elif c['kind'] == 'subscription' and len(c.get('base_plans', [])) > 1:
+            parts = []
+            for p in c['plans']:
+                what = []
+                if p['action'] == 'create':
+                    what.append('add base plan')
+                if p['prices']:
+                    what.append('prices ' + ', '.join(f'{r} {v["from"]}->{v["to"]}'
+                                                      for r, v in sorted(p['prices'].items())))
+                if p['action'] == 'update' and p.get('state') != 'ACTIVE':
+                    what.append(f'state {p.get("state")} -> ACTIVE')
+                parts.append(f'{p["id"]}: ' + ', '.join(what))
+            if c['listings']:
+                parts.append('listing ' + ', '.join(c['listings']))
+            detail = '; '.join(parts)
         elif c['action'] == 'update':
             parts = []
             if c['prices']:

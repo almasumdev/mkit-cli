@@ -35,6 +35,7 @@ push_after_deploy = true      # push the release commits when deploy finishes (d
 internal_testing_url = "..."  # shown in the deploy message
 upload_timeout = 600          # seconds per upload request
 upload_chunk_mb = 4
+hold_review = false           # true: every Play commit waits in Publishing overview until you send it (same as --hold-review)
 reports_bucket = "..."        # override MKIT_PLAY_REPORTS_BUCKET for this app
 
 [appstore]                    # iOS (Flutter apps): TestFlight, App Store review, reviews
@@ -287,6 +288,39 @@ trial = "P3D"                         # optional: free for 3 days first (P7D, P1
 trial_id = "free-trial"               # optional offer id, default free-trial
 ```
 
+One subscription can have several base plans (monthly and yearly, say): repeat
+the `[[subscription]]` with the same `id`, one entry per base plan, each with its
+own `base_plan`, `period`, `usd`, `grace`, `account_hold`, `trial` and `trial_id`.
+
+```toml
+[[subscription]]
+id = "ai_plan"
+base_plan = "monthly"
+period = "P1M"
+usd = 2.99
+title = "AI"
+trial = "P3D"
+
+[[subscription]]
+id = "ai_plan"
+base_plan = "yearly"
+period = "P1Y"
+usd = 19.99
+title = "AI"
+trial = "P3D"
+```
+
+The entries are merged into one subscription. Everything that is not
+per base plan (`title`, `description`, `benefits`, `language`, `listings`) has to
+be the same in every entry, or the file is refused with the name of the field that
+differs. A `base_plan` id can appear once per subscription. `plan` shows one
+`subscription` change that lists its base plans, then one trial change per base plan
+(`ai_plan/monthly/free-trial`; Play keeps offers per base plan, so two plans can
+both have a `free-trial`). `apply` creates the subscription once with all its base
+plans, activates each, then creates each trial. A base plan added to the file later
+is added to the Play subscription and activated; base plans already on Play keep
+their prices as for any other subscription.
+
 Every local price is the smallest amount ending in 99 worth at least the USD
 anchor. A product or subscription is sold in every region Play sells in:
 a region not listed keeps the price it already has on Play, or, where Play
@@ -302,7 +336,12 @@ nominal in the `pin_nominal` currencies. `"99"`: `3.79` to `3.99`, `110` to
 `199` (whole units from 100 up). `"49/99"` also allows 49, so the price stays
 closer to the conversion: `1.39` to `1.49`, `110` to `149`, `1400` to `1449`,
 and from 10,000 up 499 or 999 (`18000` to `18499`). It replaces what Play
-charges now, so `plan` lists every region that moves. Regions listed under
+charges now, so `plan` lists every region that moves. `pin_nominal` currencies
+keep the USD number as is (`1.99` stays `1.99`). `whole_unit` currencies stay in
+whole units with an ending, so INR at `97.5` is `99` (never `97.99`), `46.2` is
+`49` under `"49/99"`, and `110` is `149` (or `199` under `"99"`). Currencies
+Play prices without decimals (JPY, KRW, HUF, VND, CLP and the like) are treated
+as `whole_unit` automatically: JPY `350` is `399`. Regions listed under
 `[pricing.regions]` with a rate in `[pricing.rates]` follow the same ending
 from that rate (market rates keep every price close to the USD one and never
 under it).
@@ -379,6 +418,9 @@ gl = "US"         # country
 keywords = ["shopping list", "grocery list"]   # tracked by `aso rank` / `aso score`
 seeds = ["grocery list", "shared list"]         # optional: what `aso research` types (default: keywords)
 topic = ["grocery", "list", "shopping"]         # optional: a found phrase must hold one (default: the seeds' words)
+exclude = ["game", "ringtone"]                    # optional: a found phrase holding any of these is dropped
+letters = "abcdefghijklmnopqrstuvwxyz"            # optional: tried after each seed (default a-z for Latin seeds, none otherwise; set it for another script)
+min_words = 2                                     # optional: 1 for languages written without spaces, and compounds
 ```
 
 ## Secrets

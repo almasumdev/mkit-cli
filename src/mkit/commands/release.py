@@ -337,6 +337,7 @@ def deploy(ctx, args):
             uploads = play.upload_release(ctx, kind, args.track, notes=notes, dry_run=ctx.dry_run,
                                           rollout=rollout, release_name=name)
             result['uploads'] = uploads
+            result['held'] = play.hold_review(ctx) and not ctx.dry_run
             if not ctx.dry_run:
                 shipped.append('android')
             out.done(('validated, discarded: ' if ctx.dry_run else '')
@@ -398,6 +399,7 @@ def deploy(ctx, args):
     # connection to Firestore did exactly that once, and printed a traceback
     # calling itself a bug in mkit.
     reached = _where('android' in shipped, 'ios' in shipped, args.track)
+    held = 'android' in shipped and play.hold_review(ctx)
     out.step('Publish update doc')
     try:
         if doc_ok:
@@ -416,7 +418,7 @@ def deploy(ctx, args):
         # Both links on an internal release: testers open the first, and the
         # second is where it lands once promoted.
         sent = notify.send(ctx, notify.message(
-            ctx, version, f'Released to {reached}',
+            ctx, version, f'Released to {reached}' + (' (held, not sent for review)' if held else ''),
             [('Branch', repo.branch()), ('Commit', repo.head()),
              ('Internal test', project.get('play.internal_testing_url')
               if android and args.track == 'internal' else None),
@@ -453,7 +455,7 @@ def deploy(ctx, args):
 
     if out.skipped and not ctx.exit_code:
         ctx.exit_code = PARTIAL
-    out.finish(f'Released {version} to {reached}')
+    out.finish(f'Released {version} to {reached}' + (f' ({play.HELD_NOTE})' if held else ''))
     if not result.get('pushed'):
         out.line('Not pushed: git push', 'dim')
     return result
@@ -506,12 +508,16 @@ def status(ctx, args):
                    type=int),
                platforms.ARG),
          examples=('mkit promote', 'mkit promote closed', 'mkit promote prod --from closed --rollout 20',
-                   'mkit promote --platform ios', 'mkit promote --platform ios --build 104'),
+                   'mkit promote --platform ios', 'mkit promote --platform ios --build 104',
+                   'mkit promote prod --hold-review'),
          description='Play: points the destination track at what the source track holds, with its '
                      'release name and notes. iOS (prod only): makes or reuses the App Store version '
                      'for the build, attaches it, writes What\'s New from what its TestFlight testers '
                      'were told, and submits it for review; [appstore] release says whether it goes '
-                     'live when approved (after_approval, the default) or by hand (manual).')
+                     'live when approved (after_approval, the default) or by hand (manual). '
+                     '--hold-review (or [play] hold_review = true) commits the Play change without '
+                     'sending it for review: it waits in Play Console > Publishing overview until you '
+                     'send it.')
 def promote(ctx, args):
     out, project = ctx.out, ctx.project
     source = getattr(args, 'from')
@@ -562,7 +568,8 @@ def promote(ctx, args):
     subtitle = ' and '.join(([f'{src} to {dst}'] if android else [])
                             + (['TestFlight to App Store review'] if ios else []))
     out.start(f'{project.name} promote', 1 + android + ios, subtitle + (' (dry run)' if ctx.dry_run else ''))
-    result = {'promoted': [], 'dry_run': ctx.dry_run}
+    held = android and play.hold_review(ctx) and not ctx.dry_run
+    result = {'promoted': [], 'dry_run': ctx.dry_run, 'held': held}
     labels, codes = [], []
     if android:
         out.step(f'Promote from {src}')
@@ -609,13 +616,14 @@ def promote(ctx, args):
     out.step('Notify')
     if not ctx.dry_run:
         headline = ' and '.join(([f'Promoted to {dst} from {src}'
-                                  + (f', {rollout * 100:g}% rollout' if rollout else '')] if android else [])
+                                  + (f', {rollout * 100:g}% rollout' if rollout else '')
+                                  + (' (held, not sent for review)' if held else '')] if android else [])
                                 + ([f'{ios_label} submitted for App Store review'] if ios else []))
         notify.send(ctx, notify.message(ctx, labels[0], headline,
                                         [('Play Store', _listing_url(ctx) if android and args.to == 'prod' else None)]))
         hooks.run(ctx, 'post_promote', version_code=', '.join(codes))
     out.done()
-    finished = ([f'{labels[0]} {"validated for" if ctx.dry_run else "live on"} {dst}'] if android else []) \
+    finished = ([f'{labels[0]} {"validated for" if ctx.dry_run else "held, not sent for review, on" if held else "live on"} {dst}'] if android else []) \
         + ([f'{ios_label} {"ready to submit" if ctx.dry_run else "in App Store review"}'] if ios else [])
     if out.skipped and not ctx.exit_code:
         ctx.exit_code = PARTIAL

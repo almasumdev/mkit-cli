@@ -70,12 +70,13 @@ def vitals(ctx, args):
 
 
 @command('crashes', 'Top crash and ANR clusters with where they happen', risk='read', needs=('play',),
-         args=(Arg('limit', 'how many', type=int, default=10),))
+         args=(Arg('limit', 'how many', type=int, default=10),
+               Arg('days', 'how far back, in days', type=int, default=30)))
 def crashes(ctx, args):
-    issues = insight.crashes(ctx, args.limit)
+    issues = insight.crashes(ctx, args.limit, args.days)
     if not ctx.out.json:
         if not issues:
-            ctx.out.line('no crash or ANR clusters reported')
+            ctx.out.line(f'no crash or ANR clusters in the last {args.days} days')
         for i in issues:
             ctx.out.line(f'  {i["reports"]:>5} reports  {i["users"]:>4} users  {i["type"]}  '
                          f'v{i["firstVersion"]}-{i["lastVersion"]}')

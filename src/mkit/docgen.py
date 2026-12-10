@@ -55,7 +55,7 @@ def render():
         'Do not edit by hand: run `python scripts/gen_docs.py`.',
         '',
         'Global options, accepted before or after any command: `--json`, `--human`, '
-        '`--project PATH`, `--dry-run`, `--strict`, `--yes --confirm PACKAGE`, `--no-color`.',
+        '`--project PATH`, `--dry-run`, `--strict`, `--hold-review`, `--yes --confirm PACKAGE`, `--no-color`.',
         '',
         '## Risk classes',
         '',

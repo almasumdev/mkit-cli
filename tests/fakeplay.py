@@ -129,6 +129,7 @@ class FakeMonetization:
         self.products = copy.deepcopy(products or {})   # productId -> OneTimeProduct
         self.offers = copy.deepcopy(offers or {})       # (productId, optionId, offerId) -> offer
         self.subs = {}
+        self.trials = {}                                # (productId, basePlanId, offerId) -> offer
         # Set to model Play refusing to edit an offer once it is live.
         self.refuse_active_offer_edits = refuse_active_offer_edits
         # Regions Play says are not billable at the request's regions version.
@@ -169,6 +170,10 @@ class _Subscriptions:
         return _Req(lambda: {'subscriptions': list(copy.deepcopy(self.m.subs).values())})
 
     def _store(self, productId, body, old):
+        legacy = [b['basePlanId'] for b in body.get('basePlans', [])
+                  if (b.get('autoRenewingBasePlanType') or {}).get('legacyCompatible')]
+        if len(legacy) > 1:
+            raise http_error(400, 'There should be at most one legacy compatible base plan.')
         # Base plans are DRAFT until activated, as on Play.
         states = {b['basePlanId']: b.get('state', 'DRAFT') for b in (old or {}).get('basePlans', [])}
         new = copy.deepcopy(body)
@@ -201,7 +206,63 @@ class _Subscriptions:
                             b['state'] = 'ACTIVE'
                     return {}
                 return _Req(go)
+
+            def offers(self):
+                return _TrialOffers(m)
         return BasePlans()
+
+
+class _TrialOffers:
+    """Subscription offers (free trials), kept per (product, base plan, offer):
+    DRAFT until activated, and only on a base plan that exists."""
+
+    def __init__(self, m):
+        self.m = m
+
+    def _plan(self, productId, basePlanId):
+        sub = self.m.subs.get(productId)
+        if sub is None or not any(b['basePlanId'] == basePlanId for b in sub.get('basePlans', [])):
+            raise http_error(404, f'Base plan {productId}/{basePlanId} not found.')
+
+    def get(self, packageName, productId, basePlanId, offerId):
+        def go():
+            self._plan(productId, basePlanId)
+            key = (productId, basePlanId, offerId)
+            if key not in self.m.trials:
+                raise http_error(404, f'Offer {"/".join(key)} not found.')
+            return copy.deepcopy(self.m.trials[key])
+        return _Req(go)
+
+    def create(self, packageName, productId, basePlanId, offerId, body, regionsVersion_version=None):
+        def go():
+            self._plan(productId, basePlanId)
+            self.m.calls.append(('trial.create', productId, basePlanId, offerId))
+            new = copy.deepcopy(body)
+            new['state'] = 'DRAFT'
+            self.m.trials[(productId, basePlanId, offerId)] = new
+            return copy.deepcopy(new)
+        return _Req(go)
+
+    def patch(self, packageName, productId, basePlanId, offerId, body, updateMask='',
+              regionsVersion_version=None):
+        def go():
+            key = (productId, basePlanId, offerId)
+            self._plan(productId, basePlanId)
+            self.m.calls.append(('trial.patch', *key))
+            state = self.m.trials[key].get('state', 'DRAFT')
+            new = copy.deepcopy(body)
+            new['state'] = state
+            self.m.trials[key] = new
+            return copy.deepcopy(new)
+        return _Req(go)
+
+    def activate(self, packageName, productId, basePlanId, offerId, body):
+        def go():
+            key = (productId, basePlanId, offerId)
+            self.m.calls.append(('trial.activate', *key))
+            self.m.trials[key]['state'] = 'ACTIVE'
+            return {}
+        return _Req(go)
 
 
 class _Products:

@@ -7,6 +7,15 @@ it rather than doing the wrong thing.
 
 ## Unreleased
 
+## 0.8.0 - 2026-12-11
+
+**Hold a Play change before review.** The new global flag `--hold-review` (or
+`[play] hold_review = true` in `mkit.toml`) commits every Play edit without
+sending it for review: `listing apply`, `promote`, `deploy` and the rest save the
+change, and it waits in Play Console > Publishing overview until you send it.
+The output says "held: not sent for review", and the JSON result has
+`held: true`.
+
 **iOS, for Flutter apps.** This is the first public release with the App Store
 in it. `[appstore]` in `mkit.toml` switches it on, beside or instead of `[play]`,
 with one App Store Connect team API key for every app (`APP_STORE_CONNECT` in
@@ -50,7 +59,27 @@ and `mirror_pills`. The logo and name stay left to right on right-to-left pages.
 **Prices.** `[pricing] ending = "99"` prices every region at its nearest 99 price,
 and `"49/99"` also allows 49; rate-priced regions follow it too. Regions you do
 not list keep their live prices, and `products plan` warns when Play prices
-regions at a newer regions version than your file's.
+regions at a newer regions version than your file's. With an `ending`,
+`whole_unit` currencies stay in whole units (INR at 97.5 is 99, never 97.99), and
+currencies Play prices without decimals (JPY, KRW, HUF, VND, CLP and the like)
+are treated as whole units on their own.
+
+**Subscriptions with several base plans.** Repeat a `[[subscription]]` with the
+same `id`, one entry per base plan (monthly and yearly, say). `products plan`
+shows one subscription change listing its base plans and one trial change per
+base plan; `apply` creates and activates them all. A free trial applied earlier
+now follows its base plan into regions the plan gained since.
+
+**ASO research.** Each market can set `exclude` (drop phrases holding these
+words), `letters` (what autocomplete tries after each seed, for scripts other
+than Latin) and `min_words`. Demand falls by a fixed step per extra letter, so
+long phrases are no longer favoured. Install counts are read in the market's own
+language and an unreadable one is left out instead of counted as zero; a phrase
+that is a top-5 app's own title is marked `navigational`. `--market` runs save
+`research-GL-YYYYMMDD.json`, so two runs on one day keep both.
+
+**Guides.** `mkit guide ui` has a section on tap areas and press feedback: a
+48dp touch area, no overlaps, and a ripple the shape of what you see.
 
 **A guide for asking people to get Pro.** `mkit guide pro` covers the occasional
 dialog that explains Pro's benefits to free users: when it may appear, how often,
@@ -58,7 +87,13 @@ what it says and in what order, the store rules on prices and trials, and the wa
 out, `Not now` and `Don't ask again`.
 
 **Fixes.** `mkit listing pull --out` creates the folder it names. `mkit self
-status` no longer crashes on a branch that was never pushed.
+status` no longer crashes on a branch that was never pushed. `mkit crashes`
+showed no issues at all, because Play's error search answers nothing without a
+time window; it now asks for the last 30 days (`--days`). A staged rollout keeps
+the track's completed release beside it, so people outside the rollout keep
+getting the old version instead of Play giving the staged one to everyone.
+`listing plan` explains how to clear the Console task a language left on Play
+but missing from the files keeps open.
 
 ## 0.5.0 — 2026-10-23
 

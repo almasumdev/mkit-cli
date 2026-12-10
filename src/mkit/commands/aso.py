@@ -60,7 +60,8 @@ def aso_research(ctx, args):
     out.step('Ask autocomplete, then score each phrase')
     results = aso.research(ctx.project.package, markets, args.workers,
                            progress=lambda d, t, item: out.progress(d, t, item))
-    saved = aso.save(aso.results_dir(ctx.project, path), 'research', results)
+    # One file per country when --market is given, so a second run the same day does not overwrite the first.
+    saved = aso.save(aso.results_dir(ctx.project, path), 'research' + (f'-{args.market.upper()}' if args.market else ''), results)
     out.done(f'saved {saved.name}')
     if not out.json:
         for m in markets:

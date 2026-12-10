@@ -56,7 +56,12 @@ def load_keywords(project):
 def load_markets(project):
     """The keywords file's markets, for `aso research`: each with its seeds
     (the words autocomplete is asked about; the tracked keywords when none are
-    given) and its topic (a found phrase must hold one of these words)."""
+    given) and its topic (a found phrase must hold one of these words). Also
+    optional: `exclude` (a phrase holding any of these is dropped: games,
+    ringtones, another language), `letters` (the letters tried after each seed;
+    a-z for a seed in Latin letters, none otherwise, so a script that is not
+    Latin names its own) and `min_words` (2; 1 for languages written without
+    spaces and for compounds)."""
     path = project.path('aso.keywords')
     if not path or not path.is_file() or path.suffix != '.toml':
         raise UsageError(f'keywords file not found or not TOML ({path or "set keywords under [aso]"})',
@@ -69,6 +74,8 @@ def load_markets(project):
         topic = m.get('topic') or sorted({w for s in seeds for w in s.lower().split() if len(w) > 2})
         markets.append({'lang': m.get('lang', m['hl']), 'hl': m['hl'], 'gl': m['gl'],
                         'seeds': list(seeds), 'topic': [t.lower() for t in topic],
+                        'exclude': [x.lower() for x in m.get('exclude', [])],
+                        'letters': m.get('letters'), 'min_words': int(m.get('min_words', 2)),
                         'keywords': list(m.get('keywords', []))})
     return markets, path
 
@@ -210,13 +217,16 @@ def suggest(term, hl, gl):
 
 def demand(phrase, hl, gl, suggest_fn=None):
     """How much people type `phrase`: 1.0 when autocomplete offers it after
-    two letters, falling towards 0 the more letters it takes, 0 when never
-    offered. Returns (demand, letters needed or None)."""
+    two letters, falling by a seventh for every extra letter typed, never
+    below 0.05 once it is offered at all, 0 when never offered. The letters
+    count, not the share of the phrase, so a long phrase is not favoured over
+    a short one offered at the same point. Returns (demand, letters needed or
+    None)."""
     suggest_fn = suggest_fn or suggest
     n = len(phrase)
     for k in list(range(2, n, 2)) + [n]:
         if phrase in suggest_fn(phrase[:k], hl, gl):
-            return round(1 - (k - 2) / max(n - 1, 1), 2), k
+            return round(max(0.05, 1 - (k - 2) / 14), 2), k
     return 0.0, None
 
 
@@ -239,24 +249,32 @@ def research(package, markets, workers=3, *, suggest_fn=None, search_fn=None, de
     suggest_fn, search_fn = suggest_fn or suggest, search_fn or (lambda w, hl, gl: _paced(_search, w, hl, gl))
     cache, lock = {}, threading.Lock()
 
-    def details(pkg):
+    def details(pkg, hl, gl):
+        key = (pkg, hl, gl)
         with lock:
-            if pkg in cache:
-                return cache[pkg]
-        info = details_fn(pkg) if details_fn else _details(pkg)
+            if key in cache:
+                return cache[key]
+        info = details_fn(pkg) if details_fn else _details(pkg, hl, gl)
         with lock:
-            cache[pkg] = info
+            cache[key] = info
         return info
+
+    def plain(text):
+        return re.sub(r'[\W_]+', ' ', text.lower()).strip()
 
     results = []
     for m in markets:
         hl, gl = m['hl'], m['gl']
+        topic, exclude, min_words = m['topic'], m.get('exclude', []), m.get('min_words', 2)
         found = set(k.lower() for k in m['keywords'])
         for seed in m['seeds']:
-            tails = [seed] + ([f'{seed} {c}' for c in 'abcdefghijklmnopqrstuvwxyz'] if seed.isascii() else [])
-            for q in tails:
+            letters = m.get('letters')
+            if letters is None:
+                letters = 'abcdefghijklmnopqrstuvwxyz' if seed.isascii() else ''
+            for q in [seed] + [f'{seed} {c}' for c in letters]:
                 for s in suggest_fn(q, hl, gl):
-                    if len(s.split()) >= 2 and any(t in s for t in m['topic']):
+                    if (len(s.split()) >= min_words and any(t in s for t in topic)
+                            and not any(x in s for x in exclude)):
                         found.add(s)
         phrases = sorted(found)
         done = [0]
@@ -264,17 +282,23 @@ def research(package, markets, workers=3, *, suggest_fn=None, search_fn=None, de
         def one(phrase, m=m, phrases=phrases, done=done):
             d, letters = demand(phrase, m['hl'], m['gl'], suggest_fn)
             apps = search_fn(phrase, m['hl'], m['gl']) or []
-            top = [dict(details(p), package=p) for p in apps[:5]]
+            top = [dict(details(p, m['hl'], m['gl']), package=p) for p in apps[:5]]
             words = [w for w in phrase.split() if len(w) > 2]
             in_title = sum(1 for t in top if all(w in t['title'].lower() for w in words))
-            counts = sorted(t['installs'] for t in top) or [0]
+            # A top-5 app whose title is the phrase: people typing it want that app.
+            navigational = any(plain(t['title']) == plain(phrase) for t in top)
+            # An install count that could not be read is left out, not counted as zero.
+            counts = sorted(t['installs'] for t in top if t.get('label') != '?')
+            unknown = len(top) - len(counts)
+            counts = counts or [0]
             with lock:
                 done[0] += 1
                 if progress:
                     progress(done[0], len(phrases), f'{m["gl"]} {phrase}')
             return {'kw': phrase, 'lang': m['lang'], 'gl': m['gl'], 'demand': d, 'letters': letters,
                     'median_top5': counts[len(counts) // 2], 'weakest_top5': counts[0],
-                    'in_title': in_title, 'pos': apps.index(package) + 1 if package in apps else None,
+                    'in_title': in_title, 'navigational': navigational, 'installs_unreadable': unknown,
+                    'pos': apps.index(package) + 1 if package in apps else None,
                     'tracked': phrase in {k.lower() for k in m['keywords']},
                     'score': opportunity(d, counts[len(counts) // 2], in_title),
                     'top5': [{'title': t['title'][:40], 'installs': t['label']} for t in top]}
@@ -284,9 +308,9 @@ def research(package, markets, workers=3, *, suggest_fn=None, search_fn=None, de
     return results
 
 
-def _details(pkg):
-    html = _paced(_fetch, f'https://play.google.com/store/apps/details?id={pkg}&hl=en_US&gl=US') or ''
-    m = re.search(r'<div class="ClM7O">([0-9.,]+[KMB]?\+?)</div><div class="g1rdde">Downloads', html)
+def _details(pkg, hl='en_US', gl='US'):
+    html = _paced(_fetch, f'https://play.google.com/store/apps/details?id={pkg}&hl={hl}&gl={gl}') or ''
+    m = re.search(r'<div class="ClM7O">([0-9.,]+[KMB]?\+?)</div><div class="g1rdde">', html)
     t = re.search(r'<h1[^>]*><span[^>]*>(.*?)</span>', html)
     return {'installs': _to_int(m.group(1)) if m else 0, 'label': m.group(1) if m else '?',
             'title': re.sub('<[^>]+>', '', t.group(1)) if t else pkg}

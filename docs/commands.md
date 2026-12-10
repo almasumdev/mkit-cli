@@ -1,8 +1,8 @@
 # mkit command reference
 
-Generated from the command registry (mkit 0.7.x). Do not edit by hand: run `python scripts/gen_docs.py`.
+Generated from the command registry (mkit 0.8.x). Do not edit by hand: run `python scripts/gen_docs.py`.
 
-Global options, accepted before or after any command: `--json`, `--human`, `--project PATH`, `--dry-run`, `--strict`, `--yes --confirm PACKAGE`, `--no-color`.
+Global options, accepted before or after any command: `--json`, `--human`, `--project PATH`, `--dry-run`, `--strict`, `--hold-review`, `--yes --confirm PACKAGE`, `--no-color`.
 
 ## Risk classes
 
@@ -231,7 +231,7 @@ mkit deploy --yes --confirm com.example.app
 
 `publish`
 
-Play: points the destination track at what the source track holds, with its release name and notes. iOS (prod only): makes or reuses the App Store version for the build, attaches it, writes What's New from what its TestFlight testers were told, and submits it for review; [appstore] release says whether it goes live when approved (after_approval, the default) or by hand (manual).
+Play: points the destination track at what the source track holds, with its release name and notes. iOS (prod only): makes or reuses the App Store version for the build, attaches it, writes What's New from what its TestFlight testers were told, and submits it for review; [appstore] release says whether it goes live when approved (after_approval, the default) or by hand (manual). --hold-review (or [play] hold_review = true) commits the Play change without sending it for review: it waits in Play Console > Publishing overview until you send it.
 
 ```
 mkit promote [to] [--from FROM] [--rollout ROLLOUT] [--build BUILD] [--platform PLATFORM]
@@ -253,6 +253,7 @@ mkit promote closed
 mkit promote prod --from closed --rollout 20
 mkit promote --platform ios
 mkit promote --platform ios --build 104
+mkit promote prod --hold-review
 ```
 
 ### mkit rollout
@@ -383,7 +384,7 @@ mkit datasafety types
 
 `publish`, needs `[play]`, `[store]` in mkit.toml
 
-Push listing changes (only what differs) to Play
+Sends only what differs between the files and Play. --hold-review (or [play] hold_review = true) commits it without sending it for review: it waits in Play Console > Publishing overview until you send it.
 
 ```
 mkit listing apply [--text-only] [--images-only] [--locales LOCALES] [--resubmit]
@@ -402,6 +403,7 @@ Examples:
 mkit listing apply
 mkit listing apply --text-only --dry-run
 mkit listing apply --locales de-DE,es-ES,es-419,pt-BR
+mkit listing apply --hold-review
 ```
 
 ### mkit listing plan
@@ -630,12 +632,13 @@ mkit aso score [--workers WORKERS]
 Top crash and ANR clusters with where they happen
 
 ```
-mkit crashes [--limit LIMIT]
+mkit crashes [--limit LIMIT] [--days DAYS]
 ```
 
 | Argument | What |
 |---|---|
 | `--limit` | how many (default 10) |
+| `--days` | how far back, in days (default 30) |
 
 ### mkit reviews list
 

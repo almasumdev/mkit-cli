@@ -115,6 +115,37 @@ A choice from a list (a language, a currency, a list to move to) is a
   everywhere). Two pickers that mark it two ways is the bug.
 - Tapping a row applies it and closes the sheet; there is no Done button.
 
+## Tap areas and press feedback
+
+Every custom tappable thing (a stepper's minus and plus, a pill, a chip, a
+round icon button, a close X, a tile) follows the same rules. A screen never
+hand-rolls a tap on a custom shape: it uses the app's one shared tappable
+component, which carries these rules.
+
+- **The touch area is at least 48 by 48 dp**, even when what you see is
+  smaller (a 28dp circle). The extra room is invisible space around the
+  visible shape, never a bigger visible shape.
+- **Touch areas never overlap.** Two buttons side by side split the space
+  between them; a tap always lands on the one nearest the finger.
+- **The press highlight is the visible shape.** Same size, same corners: a
+  round button gets a round ripple, a pill a pill-shaped one, a rounded tile
+  one with its corners. Never a square on something round, never a ripple
+  bigger than the thing or spilling past its card.
+  - Compose: when the touch area is the shape, `clip(shape)` comes before
+    `clickable`. When the touch area is bigger than the shape, the 48dp box
+    takes the `clickable` with `indication = null`, and the visible shape
+    draws the ripple from the same `interactionSource`
+    (`.clip(shape).indication(source, ripple())`).
+  - Flutter: the ink sits on a `Material` (or `Ink`) with the shape, and the
+    `InkWell` gets the same `borderRadius` or `customBorder`. A small visual
+    gets its 48dp hit area from padding around it, with the ink still on the
+    visual.
+- **Disabled means no tap and no ripple**, and the muted look of the app.
+- **It says what it is:** a button role and a label (Less, More, Close) for
+  screen readers.
+- **Check it on a device:** hold a press on each new tappable thing and look
+  at the highlight, and tap near its edges and between neighbours.
+
 ## Checklist, every app
 
 1. No colour literal outside the theme folder, and the test that proves it.
@@ -123,3 +154,5 @@ A choice from a list (a language, a currency, a list to move to) is a
    no icon-font crown left, and the Pro tag an outline.
 4. Language and currency pickers search, and every picker marks the choice
    the same way.
+5. Every custom tappable thing goes through the one shared tappable
+   component: 48dp touch area, no overlaps, the ripple the visible shape.

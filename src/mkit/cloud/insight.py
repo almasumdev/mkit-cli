@@ -243,10 +243,23 @@ def vitals(ctx, days=28):
     return out
 
 
-def crashes(ctx, limit=10):
+def _interval(days, today=None):
+    """errorIssues:search's window: the last `days` days to today, in UTC (the
+    endpoint takes no other time zone, unlike the vitals queries). Without one
+    Play answers with no issues at all, however many it has."""
+    end = today or date.today()
+    start = end - timedelta(days=days)
+    params = {'interval.startTime.timeZone.id': 'UTC', 'interval.endTime.timeZone.id': 'UTC'}
+    for side, d in (('startTime', start), ('endTime', end)):
+        for field, value in _date(d).items():
+            params[f'interval.{side}.{field}'] = value
+    return params
+
+
+def crashes(ctx, limit=10, days=30):
     session = _session(ctx)
     data = _call(session, 'GET', f'{REPORTING}/apps/{ctx.project.package}/errorIssues:search',
-                 params={'pageSize': max(1, min(limit, 50))})
+                 params={'pageSize': max(1, min(limit, 50)), **_interval(days)})
     issues = []
     for i in data.get('errorIssues', []):
         issues.append({'type': i.get('type'), 'cause': i.get('cause'), 'location': i.get('location'),

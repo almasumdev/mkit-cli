@@ -333,16 +333,62 @@ def test_trial_plan_creates_changes_length_and_activates():
     created = money._plan_trial(_TrialPlay(None), 'com.x', SUB, body, exists=True)
     assert [c['action'] for c in created] == ['create']
     assert money._plan_trial(_TrialPlay(None), 'com.x', SUB, body, exists=False)[0]['action'] == 'create'
-    longer = money._plan_trial(_TrialPlay({'phases': [{'duration': 'P7D'}], 'state': 'ACTIVE'}),
-                               'com.x', SUB, body, exists=True)
-    assert longer[0]['action'] == 'update' and longer[0]['from'] == 'P7D'
-    draft = money._plan_trial(_TrialPlay({'phases': [{'duration': 'P3D'}], 'state': 'DRAFT'}),
-                              'com.x', SUB, body, exists=True)
+    regions = [{'regionCode': 'US'}, {'regionCode': 'IN'}]
+    longer = money._plan_trial(_TrialPlay({'phases': [{'duration': 'P7D'}], 'regionalConfigs': regions,
+                                           'state': 'ACTIVE'}), 'com.x', SUB, body, exists=True)
+    assert longer[0]['action'] == 'update' and longer[0]['from'] == 'P7D' and longer[0]['regions_added'] == []
+    draft = money._plan_trial(_TrialPlay({'phases': [{'duration': 'P3D'}], 'regionalConfigs': regions,
+                                          'state': 'DRAFT'}), 'com.x', SUB, body, exists=True)
     assert draft[0]['action'] == 'activate'
-    assert money._plan_trial(_TrialPlay({'phases': [{'duration': 'P3D'}], 'state': 'ACTIVE'}),
-                             'com.x', SUB, body, exists=True) == []
+    assert money._plan_trial(_TrialPlay({'phases': [{'duration': 'P3D'}], 'regionalConfigs': regions,
+                                         'state': 'ACTIVE'}), 'com.x', SUB, body, exists=True) == []
     assert money._plan_trial(_TrialPlay(None), 'com.x', {**SUB, 'trial': None} | {}, body, exists=True) \
         if False else True
+
+
+def test_trial_plan_reaches_regions_the_base_plan_gained():
+    body = money.subscription_body({'regions': {'USD': ['US', 'CZ']}}, SUB)
+    remote = {'phases': [{'duration': 'P3D', 'regionalConfigs': [{'regionCode': 'US', 'free': {}}]}],
+              'regionalConfigs': [{'regionCode': 'US'}], 'state': 'ACTIVE'}
+    change, = money._plan_trial(_TrialPlay(remote), 'com.x', SUB, body, exists=True)
+    assert change['action'] == 'update' and change['regions_added'] == ['CZ']
+    assert change['from'] == 'P3D' and change['state'] == 'ACTIVE'
+
+
+def test_apply_trial_patches_new_regions_in_both_places_without_activating_an_active_offer(
+        capsys, monkeypatch, app):
+    fake = _live(capsys, monkeypatch, app, AI_MONTHLY)
+    plan = fake.money.subs['ai_plan']['basePlans'][0]
+    plan['regionalConfigs'].append({'regionCode': 'CZ', 'price': money.money('CZK', 69),
+                                    'newSubscriberAvailability': True})
+    assert 'CZ' not in {c['regionCode'] for c in fake.money.trials[('ai_plan', 'monthly', 'free-trial')]
+                        ['regionalConfigs']}
+    code, data = _plan(capsys, monkeypatch, app, fake)
+    trial, = [c for c in data['result']['changes'] if c['kind'] == 'trial']
+    assert code == 10 and trial['action'] == 'update' and trial['regions_added'] == ['CZ']
+
+    code, _ = _apply(capsys, monkeypatch, app, fake)
+    assert code == 0
+    assert ('trial.patch', 'ai_plan', 'monthly', 'free-trial') in fake.money.calls
+    assert not [c for c in fake.money.calls if c[0] == 'trial.activate']
+    offer = fake.money.trials[('ai_plan', 'monthly', 'free-trial')]
+    assert offer['state'] == 'ACTIVE'
+    assert 'CZ' in {c['regionCode'] for c in offer['regionalConfigs']}
+    assert 'CZ' in {c['regionCode'] for c in offer['phases'][0]['regionalConfigs']}
+    assert _plan(capsys, monkeypatch, app, fake)[0] == 0
+
+
+def test_human_plan_shows_trial_regions_and_length_only_when_they_change(capsys, monkeypatch, app):
+    from mkit.commands.money import _show
+    from mkit.output import Output
+    base = {'kind': 'trial', 'action': 'update', 'id': 'p/free-trial', 'trial': 'P3D', 'from': 'P3D',
+            'regions_added': ['CZ', 'DE']}
+    out = Output(mode='human', color=False)
+    _show(out, [base])
+    _show(out, [dict(base, **{'from': 'P7D', 'regions_added': []})])
+    text = capsys.readouterr().out
+    assert 'reach 2 more regions' in text and 'length P3D' not in text.split('\n')[0]
+    assert 'length P7D -> P3D' in text
 
 
 @pytest.mark.parametrize('trial', ['3 days', 'P0D', 'PT3H', 'P3Y'])
@@ -410,6 +456,59 @@ def test_ending_price_rounds_up_to_the_next_ending(ending, amount, price):
     assert money.ending_price(amount, ending) == price
 
 
+@pytest.mark.parametrize('ending, amount, price', [
+    ('99', 0.7, 99), ('99', 97.5, 99), ('99', 99, 99), ('99', 110, 199), ('99', 18000, 18099),
+    ('49/99', 3, 49), ('49/99', 46.2, 49), ('49/99', 49, 49), ('49/99', 49.5, 99), ('49/99', 97.5, 99),
+    ('49/99', 110, 149), ('49/99', 150, 199), ('49/99', 1400, 1449), ('49/99', 9990, 9999),
+    ('49/99', 10000, 10499), ('49/99', 18000, 18499), ('49/99', 18500, 18999)])
+def test_whole_ending_price_is_always_a_whole_number(ending, amount, price):
+    got = money.ending_price(amount, ending, whole=True)
+    assert got == price and got == int(got) and got >= amount
+
+
+@pytest.mark.parametrize('ending', ['49/99', '99'])
+def test_whole_unit_currencies_keep_whole_units_with_an_ending(ending):
+    pricing = {'ending': ending, 'whole_unit': ['INR', 'BDT'], 'pin_nominal': ['USD', 'EUR', 'GBP'],
+               'rates': {'INR': 49.0, 'BDT': 100.0}}
+    assert money.price_for(pricing, 'INR', 1.99) == 99.0       # 97.51 -> 99, not 97.99
+    assert money.price_for(pricing, 'BDT', 1.99) == 199.0      # 199
+
+
+def test_pin_nominal_beats_whole_unit_and_ending():
+    pricing = {'ending': '49/99', 'whole_unit': ['CHF', 'INR'], 'pin_nominal': ['USD', 'CHF'],
+               'rates': {'CHF': 0.9, 'INR': 49.0}}
+    assert money.price_for(pricing, 'CHF', 1.99) == 1.99
+    assert money.price_for(pricing, 'INR', 1.99) == 99.0
+
+
+def test_zero_decimal_currencies_never_get_a_fractional_price_with_an_ending():
+    for ending in ('49/99', '99'):
+        pricing = {'ending': ending, 'rates': {'JPY': 150.0, 'KRW': 1400.0, 'HUF': 350.0}}
+        assert money.price_for(pricing, 'JPY', 2.33) == 399.0      # 349.5 -> 399
+        for cur in ('JPY', 'KRW', 'HUF'):
+            got = money.price_for(pricing, cur, 4.99)
+            assert got == int(got) and got >= 4.99 * pricing['rates'][cur]
+    assert money.price_for({'ending': '49/99', 'rates': {'JPY': 150.0}}, 'JPY', 2.0) == 349.0   # 300 -> 349
+
+
+def test_without_an_ending_prices_are_unchanged():
+    pricing = {'whole_unit': ['INR', 'BDT'], 'rates': {'INR': 94.79, 'BDT': 123.03, 'JPY': 150.0, 'CAD': 1.4}}
+    assert money.price_for(pricing, 'INR', 4.99) == 499.0
+    assert money.price_for(pricing, 'BDT', 0.99) == 199.0
+    assert money.price_for(pricing, 'JPY', 4.99) == 748.99
+    assert money.price_for(pricing, 'CAD', 3.99) == 5.99
+    assert money.price_for(pricing, 'USD', 4.99) == 4.99
+
+
+def test_an_ending_keeps_inr_whole_when_filling_regions():
+    pricing = {'ending': '49/99', 'whole_unit': ['INR'], 'pin_nominal': ['USD'], 'rates': {}}
+    converted = {'IN': {'currency': 'INR', 'amount': 97.5}, 'JP': {'currency': 'JPY', 'amount': 350.0},
+                 'US': {'currency': 'USD', 'amount': 1.99}, 'CA': {'currency': 'CAD', 'amount': 2.71}}
+    out = money.fill_regions([], [], converted, pricing, 1.99, {})
+    prices = {c['regionCode']: money.amount_of(c['price']) for c in out}
+    assert prices == {'IN': 99.0, 'JP': 399.0, 'US': 1.99, 'CA': 2.99}
+
+
 def test_an_ending_prices_every_region_and_replaces_live_prices(capsys, monkeypatch, app):
     fake = FakePlay()
     fake.money.convert.update({'DE': ('EUR', 0.9), 'BD': ('BDT', 150), 'AE': ('AED', 3.83)})
@@ -435,3 +534,184 @@ def test_plan_warns_when_play_prices_at_a_newer_regions_version(capsys, monkeypa
     fake.money.region_version = '2022/02'
     code, data = _plan(capsys, monkeypatch, app, fake)
     assert not any('regions_version' in w for w in data['warnings'])
+
+
+# ------------------------------------------------------------------ several base plans, one id
+
+AI = '''regions_version = "2022/02"
+
+[[subscription]]
+id = "ai_plan"
+base_plan = "monthly"
+period = "P1M"
+usd = 2.99
+title = "AI"
+benefits = ["Writes replies"]
+trial = "P3D"
+
+[[subscription]]
+id = "ai_plan"
+base_plan = "yearly"
+period = "P1Y"
+usd = 19.99
+title = "AI"
+benefits = ["Writes replies"]
+trial = "P3D"
+'''
+AI_MONTHLY = AI[:AI.index('\n[[subscription]]', AI.index('[[subscription]]') + 1)]
+
+
+def _load(app, text):
+    from mkit import config
+    _write(app, text)
+    return money.load(config.load(project=app))
+
+
+def test_entries_with_one_id_are_one_subscription_with_several_base_plans(app):
+    data = _load(app, AI + SUBS.split('\n', 2)[2])
+    ai, cloud = data['subscription']
+    assert [s['id'] for s in data['subscription']] == ['ai_plan', 'cloud_monthly']
+    assert [p['base_plan'] for p in ai['plans']] == ['monthly', 'yearly']
+    assert 'plans' not in cloud                          # a lone entry is untouched
+    body = money.subscription_body({'regions': {'USD': ['US']}}, ai)
+    assert [b['basePlanId'] for b in body['basePlans']] == ['monthly', 'yearly']
+    assert [b['autoRenewingBasePlanType']['billingPeriodDuration'] for b in body['basePlans']] == ['P1M', 'P1Y']
+
+
+@pytest.mark.parametrize('change, needle', [
+    (('title = "AI"', 'title = "AI Pro"'), 'title'),
+    (('benefits = ["Writes replies"]', 'benefits = ["Other"]'), 'benefits'),
+    (('title = "AI"\nbenefits', 'title = "AI"\ndescription = "Hi"\nbenefits'), 'description'),
+])
+def test_base_plan_entries_that_disagree_on_a_shared_field_are_refused(app, change, needle):
+    head, tail = AI.rsplit('\n[[subscription]]', 1)
+    text = head + '\n[[subscription]]' + tail.replace(*change)
+    with pytest.raises(Exception) as e:
+        _load(app, text)
+    assert e.value.code == 'BAD_PRODUCTS'
+    assert 'ai_plan' in str(e.value) and needle in str(e.value) and 'differs' in str(e.value)
+
+
+def test_a_base_plan_id_cannot_repeat_within_a_subscription(app):
+    with pytest.raises(Exception) as e:
+        _load(app, AI.replace('base_plan = "yearly"', 'base_plan = "monthly"'))
+    assert e.value.code == 'BAD_PRODUCTS' and "'monthly'" in str(e.value) and 'ai_plan' in str(e.value)
+
+
+def test_plan_shows_one_subscription_with_its_base_plans_and_each_trial(capsys, monkeypatch, app):
+    _write(app, AI)
+    code, data = _plan(capsys, monkeypatch, app, FakePlay())
+    assert code == 10
+    changes = data['result']['changes']
+    assert [(c['kind'], c['action'], c['id']) for c in changes] == [
+        ('subscription', 'create', 'ai_plan'),
+        ('trial', 'create', 'ai_plan/monthly/free-trial'),
+        ('trial', 'create', 'ai_plan/yearly/free-trial')]
+    assert changes[0]['base_plans'] == ['monthly', 'yearly']
+    assert [(c['plan'], c['offer']) for c in changes[1:]] == [('monthly', 'free-trial'), ('yearly', 'free-trial')]
+    assert all('body' not in c for c in changes)
+
+
+def test_human_plan_lists_the_base_plans(capsys, monkeypatch, app):
+    _write(app, AI)
+    monkeypatch.setattr(auth, 'play', lambda ctx, timeout=None: FakePlay())
+    cli.main(['--human', '--project', str(app), 'products', 'plan'])
+    text = capsys.readouterr().out
+    assert 'create   subscription ai_plan  base plans monthly, yearly' in text
+    assert text.count('   trial ') == 2 and 'ai_plan/yearly/free-trial  free for P3D' in text
+
+
+def test_apply_creates_the_subscription_once_with_every_base_plan_and_trial(capsys, monkeypatch, app):
+    _write(app, AI)
+    fake = FakePlay()
+    code, _ = _apply(capsys, monkeypatch, app, fake)
+    assert code == 0
+    assert fake.money.calls == [
+        ('subscription.create', 'ai_plan'),
+        ('plan.activate', 'ai_plan', 'monthly'),
+        ('plan.activate', 'ai_plan', 'yearly'),
+        ('trial.create', 'ai_plan', 'monthly', 'free-trial'),
+        ('trial.activate', 'ai_plan', 'monthly', 'free-trial'),
+        ('trial.create', 'ai_plan', 'yearly', 'free-trial'),
+        ('trial.activate', 'ai_plan', 'yearly', 'free-trial')]
+    sub = fake.money.subs['ai_plan']
+    assert [(b['basePlanId'], b['state']) for b in sub['basePlans']] == [('monthly', 'ACTIVE'), ('yearly', 'ACTIVE')]
+    prices = {b['basePlanId']: money.amount_of(next(c for c in b['regionalConfigs']
+                                                    if c['regionCode'] == 'US')['price'])
+              for b in sub['basePlans']}
+    assert prices == {'monthly': 2.99, 'yearly': 19.99}
+    assert {k: t['state'] for k, t in fake.money.trials.items()} == {
+        ('ai_plan', 'monthly', 'free-trial'): 'ACTIVE', ('ai_plan', 'yearly', 'free-trial'): 'ACTIVE'}
+    assert _plan(capsys, monkeypatch, app, fake)[0] == 0
+
+
+def test_a_base_plan_added_later_is_created_and_activated_leaving_the_others_alone(capsys, monkeypatch, app):
+    fake = _live(capsys, monkeypatch, app, AI_MONTHLY)
+    assert [b['basePlanId'] for b in fake.money.subs['ai_plan']['basePlans']] == ['monthly']
+    # A price changed in Play Console on the existing plan: kept, as for any single plan.
+    for c in fake.money.subs['ai_plan']['basePlans'][0]['regionalConfigs']:
+        if c['regionCode'] == 'IN':
+            c['price'] = money.money('INR', 199)
+
+    _write(app, AI)
+    code, data = _plan(capsys, monkeypatch, app, fake)
+    assert code == 10
+    sub, trial = data['result']['changes']
+    assert (sub['kind'], sub['action'], sub['id']) == ('subscription', 'update', 'ai_plan')
+    assert [(p['id'], p['action']) for p in sub['plans']] == [('yearly', 'create')]
+    assert sub['base_plans'] == ['monthly', 'yearly']
+    assert (trial['kind'], trial['action'], trial['id']) == ('trial', 'create', 'ai_plan/yearly/free-trial')
+
+    code, _ = _apply(capsys, monkeypatch, app, fake)
+    assert code == 0
+    assert fake.money.calls[0] == ('subscription.patch', 'ai_plan')
+    assert ('plan.activate', 'ai_plan', 'yearly') in fake.money.calls
+    assert ('trial.create', 'ai_plan', 'yearly', 'free-trial') in fake.money.calls
+    assert ('trial.create', 'ai_plan', 'monthly', 'free-trial') not in fake.money.calls
+    plans = {b['basePlanId']: b for b in fake.money.subs['ai_plan']['basePlans']}
+    assert {k: b['state'] for k, b in plans.items()} == {'monthly': 'ACTIVE', 'yearly': 'ACTIVE'}
+    monthly_in = next(c for c in plans['monthly']['regionalConfigs'] if c['regionCode'] == 'IN')
+    assert money.amount_of(monthly_in['price']) == 199
+    assert _plan(capsys, monkeypatch, app, fake)[0] == 0
+
+
+def test_a_price_change_on_one_of_several_base_plans_names_that_plan(capsys, monkeypatch, app):
+    fake = _live(capsys, monkeypatch, app, AI)
+    # The file prices the US itself, so a new USD amount reaches Play there.
+    _write(app, AI.replace('usd = 19.99', 'usd = 24.99').replace(
+        'regions_version = "2022/02"\n', 'regions_version = "2022/02"\n[pricing.regions]\nUSD = ["US"]\n'))
+    code, data = _plan(capsys, monkeypatch, app, fake)
+    sub, = [c for c in data['result']['changes'] if c['kind'] == 'subscription']
+    assert code == 10 and [(p['id'], p['action']) for p in sub['plans']] == [('yearly', 'update')]
+    assert sub['prices'] == {'yearly/US': {'from': 19.99, 'to': 24.99}}
+
+
+def _legacy(fake):
+    return [b['basePlanId'] for b in fake.money.subs['ai_plan']['basePlans']
+            if b['autoRenewingBasePlanType']['legacyCompatible']]
+
+
+def test_only_the_first_base_plan_is_legacy_compatible(capsys, monkeypatch, app):
+    _write(app, AI)
+    fake = FakePlay()
+    code, _ = _apply(capsys, monkeypatch, app, fake)    # Play refuses a second legacy base plan
+    assert code == 0 and _legacy(fake) == ['monthly']
+    assert _plan(capsys, monkeypatch, app, fake)[0] == 0
+
+
+def test_a_base_plan_added_later_never_becomes_a_second_legacy_one(capsys, monkeypatch, app):
+    fake = _live(capsys, monkeypatch, app, AI_MONTHLY)
+    assert _legacy(fake) == ['monthly']
+    _write(app, AI)
+    assert _apply(capsys, monkeypatch, app, fake)[0] == 0
+    assert _legacy(fake) == ['monthly']
+
+
+def test_the_base_plan_play_already_marks_legacy_stays_the_only_one(capsys, monkeypatch, app):
+    # Play's legacy plan is yearly; the file now lists monthly first.
+    fake = _live(capsys, monkeypatch, app, AI_MONTHLY.replace('monthly', 'yearly'))
+    assert _legacy(fake) == ['yearly']
+    _write(app, AI)
+    code, _ = _apply(capsys, monkeypatch, app, fake)
+    assert code == 0 and _legacy(fake) == ['yearly']
+

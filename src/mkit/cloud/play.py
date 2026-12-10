@@ -40,6 +40,8 @@ MANUAL_REVIEW_NOTE = ('Play would not send these changes for review by itself (t
                       'rejected update or an open policy issue), so they are saved but not '
                       'submitted. Send them in Play Console > Publishing overview > Send '
                       'changes for review.')
+HELD_NOTE = ('held: not sent for review; send it in Play Console > Publishing overview > Send '
+             'changes for review.')
 
 NO_WEAR_TRACK = ('No Wear OS track exists on Play, so the watch bundle was not uploaded. Add it '
                  'once in Play Console > Test and release > Advanced settings > Form factors > '
@@ -56,6 +58,17 @@ def label(track):
     return f'Wear {text}' if track.startswith(WEAR_PREFIX) else text
 
 
+def hold_review(ctx):
+    """True when Play changes should wait in Publishing overview: --hold-review
+    on the command line, or [play] hold_review = true in mkit.toml."""
+    if getattr(ctx, 'hold_review', False):
+        return True
+    value = ctx.project.get('play.hold_review', False)
+    if isinstance(value, str):  # MKIT_PLAY_HOLD_REVIEW=1 comes in as text
+        return value.strip().lower() in ('1', 'true', 'yes', 'on')
+    return bool(value)
+
+
 class Edit:
     """One Play edit, discarded on exit unless it was committed."""
 
@@ -69,6 +82,9 @@ class Edit:
         self.committed = False
         # Set once Play refuses to send this edit for review by itself.
         self.manual_review = False
+        # --hold-review or [play] hold_review: commit with changesNotSentForReview
+        # from the start, so the changes wait in Publishing overview until sent.
+        self.hold_review = hold_review(ctx)
         # The Google client is not thread-safe: each worker thread gets its
         # own (an injected test service is shared as is).
         self._local = threading.local()
@@ -125,6 +141,11 @@ class Edit:
             packageName=p, editId=i, track=track, body={'track': track, 'releases': releases}),
             f'stage {track}')
 
+    @property
+    def not_sent(self):
+        """True when this edit is saved but will not be sent for review by itself."""
+        return self.manual_review or self.hold_review
+
     def validate(self):
         """Validate. When Play will not send the edit for review by itself, it
         refuses to validate it too; the commit, marked to be sent from Play
@@ -149,18 +170,20 @@ class Edit:
             kwargs['changesInReviewBehavior'] = 'ERROR_IF_IN_REVIEW'
 
         def run():
-            extra = {'changesNotSentForReview': True} if self.manual_review else {}
+            extra = {'changesNotSentForReview': True} if self.not_sent else {}
             self.call(lambda e, p, i: e.commit(packageName=p, editId=i, **kwargs, **extra),
                       'commit')
         try:
             run()
         except HttpError as error:
-            if self.manual_review or _MANUAL_REVIEW not in str(error):
+            if self.not_sent or _MANUAL_REVIEW not in str(error):
                 raise
             self.manual_review = True
             run()
         self.committed = True
-        if self.manual_review:
+        if self.hold_review:
+            output.out.warn(HELD_NOTE)
+        elif self.manual_review:
             output.out.warn(MANUAL_REVIEW_NOTE)
 
     def finish(self, dry_run, in_review='resubmit'):
@@ -260,11 +283,23 @@ def _is_draft_only(error):
     return isinstance(error, HttpError) and (_DRAFT_ONLY in str(error) or auth.status_of(error) >= 500)
 
 
+def _releases_for(edit, track, release):
+    """The releases to put on `track` for `release`. A staged one goes beside
+    the track's completed release, which everyone outside the rollout keeps
+    getting: alone on the track, Play gives a staged release to everyone."""
+    if release['status'] not in ('inProgress', 'halted'):
+        return [release]
+    keep = [{k: v for k, v in r.items() if k in ('versionCodes', 'name', 'releaseNotes', 'status')}
+            for r in edit.track(track).get('releases', [])
+            if r.get('status') == 'completed' and r.get('versionCodes') != release['versionCodes']]
+    return keep + [release]
+
+
 def _stage(edit, track, release):
     """Stage `release` on `track` and validate; fall back to a draft release on
     an app Play still treats as a draft. Returns the status that validated."""
     from googleapiclient.errors import HttpError
-    edit.set_track(track, [release])
+    edit.set_track(track, _releases_for(edit, track, release))
     try:
         edit.validate()
         return release['status']

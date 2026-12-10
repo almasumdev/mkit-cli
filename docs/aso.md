@@ -105,19 +105,29 @@ mkit aso research --market DE   # one country
 ```
 
 - **Found through autocomplete.** Each market's `seeds` are typed into Play's
-  own search box, alone and followed by every letter ("grocery list a",
-  "grocery list b", ...), which is how the long tail shows itself. Phrases of
-  one word, or with none of the market's `topic` words, are dropped. The
-  tracked `keywords` are always scored too.
+  own search box, alone and followed by a letter ("grocery list a",
+  "grocery list b", ...), which is how the long tail shows itself. A phrase of
+  fewer than `min_words` words (2), without one of the market's `topic` words,
+  or holding any `exclude` word (games, ringtones, another language: the noise
+  a seed like "dnd" pulls in) is dropped. The tracked `keywords` are always
+  scored too. The letters tried are a-z for a seed in Latin letters and none
+  for another script, unless the market gives its own `letters`.
 - **demand** (0 to 1): how few letters autocomplete needs before it offers
-  the phrase. 1.0 is offered after two letters; 0 is never offered, which
-  means few people type it, not none.
+  the phrase. 1.0 is offered after two letters, then a seventh less for each
+  letter more, never below 0.05 once it is offered; 0 is never offered, which
+  means few people type it, not none. It is a ranking inside autocomplete, not
+  a count of searches: use it to compare phrases that start with the same word,
+  and trust the search terms report in Play Console for volume.
 - **median top 5**: installs of the middle of the five apps Play shows for
-  it. **in titles**: how many of those five carry the phrase in their title.
+  it, read in the market's own language (an install count that cannot be read
+  is left out, not counted as zero). **in titles**: how many of those five
+  carry the phrase in their title. **navigational**: a top-5 title is the
+  phrase itself, so the people typing it want that app; skip it.
 - **score**: demand a new app can reach, discounted by both. Sort by it.
 
 It is slow on purpose (thousands of requests, paced), and saves
-`research-YYYYMMDD.json` beside the rank scans.
+`research-YYYYMMDD.json` beside the rank scans (`research-GL-YYYYMMDD.json` with
+`--market`, so two runs on the same day keep both).
 
 ```toml
 [[market]]

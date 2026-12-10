@@ -1183,6 +1183,43 @@ def _answers(exe):
         shutil.rmtree(profile, ignore_errors=True)
 
 
+def _chromium_table():
+    """Every place an installed Chromium browser may be: (family, path or command)."""
+    which = lambda *names: [(fam, shutil.which(n) or '') for fam, n in names]  # noqa: E731
+    local = os.path.expandvars(r'%LOCALAPPDATA%')
+    return [
+        ('edge', r'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'),
+        ('edge', r'C:\Program Files\Microsoft\Edge\Application\msedge.exe'),
+        ('chrome', r'C:\Program Files\Google\Chrome\Application\chrome.exe'),
+        ('chrome', os.path.join(local, r'Google\Chrome\Application\chrome.exe')),
+        ('chrome', '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'),
+        ('edge', '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge'),
+        ('brave', r'C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe'),
+        ('brave', r'C:\Program Files (x86)\BraveSoftware\Brave-Browser\Application\brave.exe'),
+        ('brave', os.path.join(local, r'BraveSoftware\Brave-Browser\Application\brave.exe')),
+        ('brave', '/Applications/Brave Browser.app/Contents/MacOS/Brave Browser'),
+        ('brave', '/opt/brave.com/brave/brave-browser'),
+        *which(('edge', 'msedge'), ('edge', 'microsoft-edge'), ('chrome', 'google-chrome'),
+               ('chromium', 'chromium'), ('chromium', 'chromium-browser'), ('chrome', 'chrome'),
+               ('brave', 'brave-browser'), ('brave', 'brave')),
+    ]
+
+
+def installed_chromiums(families=None):
+    """Chromium browsers installed on this computer, as paths that exist.
+
+    `families` puts them in that order (any of brave, chrome, edge, chromium)
+    and leaves out the others. Without it the list is what the art renderer
+    has always tried: Edge, Chrome and the generic Chromium names, in the order
+    of the table above, without Brave."""
+    table = [(f, p) for f, p in _chromium_table() if p and Path(p).is_file()]
+    if families is None:
+        table = [(f, p) for f, p in table if f != 'brave']
+    else:
+        table = sorted((fp for fp in table if fp[0] in families), key=lambda fp: families.index(fp[0]))
+    return list(dict.fromkeys(p for _, p in table))
+
+
 def browser(project):
     """A Chromium-based browser to draw pages: [art] browser, else the first of
     Edge, Chrome or a Playwright Chromium that answers."""
@@ -1193,14 +1230,7 @@ def browser(project):
         raise NotFound(f'[art] browser not found: {named}', code='NO_BROWSER')
     exe = '.exe' if os.name == 'nt' else ''
     candidates = [
-        r'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe',
-        r'C:\Program Files\Microsoft\Edge\Application\msedge.exe',
-        r'C:\Program Files\Google\Chrome\Application\chrome.exe',
-        os.path.expandvars(r'%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe'),
-        '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-        '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
-        *(shutil.which(n) or '' for n in ('msedge', 'microsoft-edge', 'google-chrome', 'chromium',
-                                          'chromium-browser', 'chrome')),
+        *installed_chromiums(),
         *_playwright('chromium_headless_shell-*/*/chrome-headless-shell' + exe),
         *_playwright('chromium-*/*/chrome' + exe),
     ]

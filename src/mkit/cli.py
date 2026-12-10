@@ -8,6 +8,7 @@ Global flags work before or after the command name:
     --yes --confirm PKG  approve a publish-class command without a prompt
     --dry-run            do everything except the change itself
     --strict             a skipped pipeline step is a failure, not a warning
+    --hold-review        commit Play changes without sending them for review
     --no-color
 """
 import argparse
@@ -31,6 +32,7 @@ class Context:
     confirm: str | None = None
     dry_run: bool = False
     strict: bool = False
+    hold_review: bool = False
     exit_code: int = 0
     extra: dict = field(default_factory=dict)
 
@@ -61,6 +63,9 @@ def _global_flags(parser, suppress):
                    help='do everything except the change itself')
     g.add_argument('--strict', action='store_true', default=flag_default,
                    help='treat a skipped pipeline step as a failure')
+    g.add_argument('--hold-review', action='store_true', default=flag_default,
+                   help='commit Play changes without sending them for review; send them from '
+                        'Play Console > Publishing overview')
     g.add_argument('--no-color', action='store_true', default=flag_default)
 
 
@@ -138,7 +143,7 @@ def main(argv=None):
 
     cmd = REGISTRY[name]
     ctx = Context(out=out, command=name, yes=args.yes, confirm=args.confirm,
-                  dry_run=args.dry_run, strict=args.strict)
+                  dry_run=args.dry_run, strict=args.strict, hold_review=args.hold_review)
     try:
         if cmd.needs_project or args.project:
             ctx.project = config.load(project=args.project)

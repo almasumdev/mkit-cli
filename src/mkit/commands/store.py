@@ -41,6 +41,8 @@ def _show_plan(out, result):
         out.line(f'  detail {k}: {v["from"] or "(empty)"} -> {v["to"]}')
     if result['remote_only']:
         out.line(f'  on Play but not in the files (left alone): {", ".join(result["remote_only"])}', 'dim')
+        out.line('  A language left like that with an unfinished listing keeps the Console task "Set up your '
+                 'store listing" open: add it to [store.locales] (it gets the same text and art) or delete it.', 'dim')
     if result.get('no_listing'):
         out.line(f'  images not planned, no listing on Play yet (apply the text first): '
                  f'{", ".join(result["no_listing"])}', 'yellow')
@@ -78,7 +80,11 @@ def listing_plan(ctx, args):
                             Arg('resubmit', 'cancel a review already running and resubmit everything',
                                 kind='flag')),
          examples=('mkit listing apply', 'mkit listing apply --text-only --dry-run',
-                   'mkit listing apply --locales de-DE,es-ES,es-419,pt-BR'))
+                   'mkit listing apply --locales de-DE,es-ES,es-419,pt-BR',
+                   'mkit listing apply --hold-review'),
+         description='Sends only what differs between the files and Play. --hold-review (or [play] '
+                     'hold_review = true) commits it without sending it for review: it waits in '
+                     'Play Console > Publishing overview until you send it.')
 def listing_apply(ctx, args):
     text, images = _scope(args)
     out = ctx.out
@@ -103,12 +109,15 @@ def listing_apply(ctx, args):
     if not ctx.out.json:
         if ctx.dry_run:
             ctx.out.line('validated on Play; nothing committed (dry run)', 'green')
+        elif edit.hold_review:
+            ctx.out.line('held: not sent for review; send it in Play Console > Publishing overview', 'green')
         elif edit.manual_review:
             ctx.out.line('committed; send it for review in Play Console (see the warning)', 'green')
         else:
             ctx.out.line('committed; Play reviews listing changes before they show', 'green')
     return dict(store.public(result), changed=not ctx.dry_run, dry_run=ctx.dry_run,
-                sent_for_review=not ctx.dry_run and not edit.manual_review)
+                sent_for_review=not ctx.dry_run and not edit.not_sent,
+                held=edit.hold_review and not ctx.dry_run)
 
 
 @command('listing pull', 'Save the live listing (all locales) to a JSON backup', risk='read',

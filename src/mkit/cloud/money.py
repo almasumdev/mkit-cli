@@ -40,6 +40,9 @@ The file is [store] products in mkit.toml (e.g. store/products.toml):
     description = "Cancel any time."
     benefits = ["Unlimited layouts"]
 
+    # One subscription with several base plans: repeat the id, one entry per base plan.
+    # Title, description, benefits and listings must be the same in every entry.
+
 Every price is the smallest amount ending in 99 that is worth at least the
 anchor: rounding up is what makes "never below the dollar price" true by
 construction. Regions not listed get Play's own conversion from the USD/EUR
@@ -91,7 +94,46 @@ def load(project):
         if 'trial_id' in item and not ID_RE.match(str(item['trial_id'])):
             raise UsageError(f'{path.name}: {item["id"]}: trial_id {item["trial_id"]!r}: a-z, 0-9 and '
                              f'hyphens, starting with a letter or digit', code='BAD_PRODUCTS')
+    if 'subscription' in data:
+        data['subscription'] = merge_subscriptions(path.name, data['subscription'])
     return data
+
+
+# What one base plan decides; every other key of a [[subscription]] belongs to the
+# subscription and must be the same in each entry that shares its id.
+PLAN_KEYS = {'base_plan', 'period', 'usd', 'grace', 'account_hold', 'trial', 'trial_id'}
+
+
+def merge_subscriptions(name, items):
+    """[[subscription]] entries with one id are one subscription with several
+    base plans. A merged subscription is its first entry plus `plans`, every
+    entry in file order; a lone entry stays as it is."""
+    groups = {}
+    for item in items:
+        groups.setdefault(item['id'], []).append(item)
+    merged = []
+    for sid, entries in groups.items():
+        if len(entries) == 1:
+            merged.append(entries[0])
+            continue
+        plan_ids = [e.get('base_plan', 'monthly') for e in entries]
+        for plan_id in sorted(set(plan_ids)):
+            if plan_ids.count(plan_id) > 1:
+                raise UsageError(f'{name}: subscription {sid}: base plan {plan_id!r} appears more than once; '
+                                 f'each [[subscription]] entry with this id needs its own base_plan',
+                                 code='BAD_PRODUCTS')
+        for key in sorted(set().union(*entries) - PLAN_KEYS - {'id'}):
+            if any(e.get(key) != entries[0].get(key) for e in entries[1:]):
+                raise UsageError(f'{name}: subscription {sid}: {key} differs between its base plan entries; '
+                                 f'{key} belongs to the subscription, so it must be the same in every entry',
+                                 code='BAD_PRODUCTS')
+        merged.append(dict(entries[0], plans=entries))
+    return merged
+
+
+def plans_of(item):
+    """The base plan entries of a subscription from the file."""
+    return item.get('plans') or [item]
 
 
 # offerId and purchaseOptionId: Play's own rule, up to 63 characters.
@@ -178,7 +220,9 @@ def _check_offers(name, item):
 def price_for(pricing, currency, usd):
     """The smallest price in `currency` ending in 99 worth at least `usd`, or,
     with `ending` under [pricing], the smallest with that ending ("49/99"
-    keeps it closer: 4.12 -> 4.49, 412 -> 449)."""
+    keeps it closer: 4.12 -> 4.49, 412 -> 449). pin_nominal currencies keep the
+    USD number; whole_unit and zero-decimal currencies get whole units only
+    (97.5 -> 99, never 97.99) when `ending` is set."""
     if currency in pricing.get('pin_nominal', ['USD', 'EUR', 'GBP']):
         return round(usd, 2)
     rates = pricing.get('rates', {})
@@ -186,7 +230,7 @@ def price_for(pricing, currency, usd):
         raise UsageError(f'no rate for {currency} under [pricing.rates]', code='BAD_PRODUCTS')
     want = usd * rates[currency]
     if pricing.get('ending') in ENDINGS:
-        return ending_price(want, pricing['ending'])
+        return ending_price(want, pricing['ending'], is_whole_unit(pricing, currency))
     if currency in pricing.get('whole_unit', []):
         hundreds = 0
         while hundreds * 100 + 99 < want:
@@ -226,16 +270,45 @@ ENDINGS = {
 }
 
 
-def ending_price(amount, ending='99'):
+# Whole-unit prices per `[pricing] ending` (units, not cents): (from amount, step, endings).
+WHOLE_ENDINGS = {
+    '99': ((0, 100, (99,)),),
+    '49/99': ((0, 100, (49, 99)), (10000, 1000, (499, 999))),
+}
+
+# Currencies Play prices without decimals; a fractional price is refused for them.
+ZERO_DECIMAL = frozenset({'BIF', 'CLP', 'DJF', 'GNF', 'HUF', 'ISK', 'JPY', 'KMF', 'KRW', 'PYG', 'RWF',
+                          'UGX', 'VND', 'VUV', 'XAF', 'XOF', 'XPF'})
+
+
+def is_whole_unit(pricing, currency):
+    """True when `currency` is priced in whole units: listed under whole_unit, or a
+    zero-decimal currency."""
+    return currency in pricing.get('whole_unit', []) or currency in ZERO_DECIMAL
+
+
+def ending_price(amount, ending='99', whole=False):
     """The smallest price at or above `amount` with one of the endings:
     "99": 3.79 -> 3.99, 110 -> 199; "49/99": 1.39 -> 1.49, 110 -> 149,
-    1400 -> 1449, 18000 -> 18499. Whole units from 100 up."""
+    1400 -> 1449, 18000 -> 18499. Whole units from 100 up. With `whole` the
+    price is always a whole number (INR/JPY): "99": 97.5 -> 99, 110 -> 199;
+    "49/99": 46.2 -> 49, 97.5 -> 99, 110 -> 149, 18000 -> 18499."""
+    if whole:
+        return _whole_ending_price(amount, ending)
     tiers = ENDINGS[ending]
     _, step, offsets = next(t for t in reversed(tiers) if amount >= t[0])
     cents = round(amount * 100)
     best = min(k * step + o for k in range(cents // step - 1, cents // step + 2) for o in offsets
                if k >= 0 and k * step + o >= cents)
     return best / 100 if step == 100 else float(best // 100)
+
+
+def _whole_ending_price(amount, ending):
+    amount = round(amount, 2)
+    _, step, offsets = next(t for t in reversed(WHOLE_ENDINGS[ending]) if amount >= t[0])
+    base = int(amount // step)
+    return float(min(k * step + o for k in range(max(base - 1, 0), base + 2) for o in offsets
+                     if k * step + o >= amount))
 
 
 def fill_regions(configs, current_configs, converted, pricing, usd, extra):
@@ -266,7 +339,8 @@ def fill_regions(configs, current_configs, converted, pricing, usd, extra):
         if v['currency'] in pinned:
             amount = round(usd, 2)
         else:
-            amount = ending_price(v['amount'], ending) if ending else v['amount']
+            amount = (ending_price(v['amount'], ending, is_whole_unit(pricing, v['currency']))
+                      if ending else v['amount'])
         out.append({'regionCode': region, 'price': money(v['currency'], amount), **extra})
     return sorted(out, key=lambda c: c['regionCode'])
 
@@ -308,27 +382,30 @@ def product_body(package, pricing, item):
     }
 
 
-def subscription_body(pricing, item):
+def base_plan_body(pricing, item, legacy=True):
     usd_anchor = price_for(pricing, 'USD', item['usd'])
     eur_anchor = price_for(pricing, 'EUR', item['usd'])
     return {
-        'productId': item['id'], 'listings': _listings(item),
-        'basePlans': [{
-            'basePlanId': item.get('base_plan', 'monthly'), 'state': 'ACTIVE',
-            'autoRenewingBasePlanType': {
-                'billingPeriodDuration': item.get('period', 'P1M'),
-                'gracePeriodDuration': item.get('grace', 'P7D'),
-                'accountHoldDuration': item.get('account_hold', 'P30D'),
-                'resubscribeState': 'RESUBSCRIBE_STATE_ACTIVE',
-                'prorationMode': 'SUBSCRIPTION_PRORATION_MODE_CHARGE_ON_NEXT_BILLING_DATE',
-                'legacyCompatible': True,
-            },
-            'regionalConfigs': [{'regionCode': r, 'price': money(c, a), 'newSubscriberAvailability': True}
-                                for r, (c, a) in sorted(regional_prices(pricing, item['usd']).items())],
-            'otherRegionsConfig': {'usdPrice': money('USD', usd_anchor), 'eurPrice': money('EUR', eur_anchor),
-                                   'newSubscriberAvailability': True},
-        }],
+        'basePlanId': item.get('base_plan', 'monthly'), 'state': 'ACTIVE',
+        'autoRenewingBasePlanType': {
+            'billingPeriodDuration': item.get('period', 'P1M'),
+            'gracePeriodDuration': item.get('grace', 'P7D'),
+            'accountHoldDuration': item.get('account_hold', 'P30D'),
+            'resubscribeState': 'RESUBSCRIBE_STATE_ACTIVE',
+            'prorationMode': 'SUBSCRIPTION_PRORATION_MODE_CHARGE_ON_NEXT_BILLING_DATE',
+            'legacyCompatible': legacy,
+        },
+        'regionalConfigs': [{'regionCode': r, 'price': money(c, a), 'newSubscriberAvailability': True}
+                            for r, (c, a) in sorted(regional_prices(pricing, item['usd']).items())],
+        'otherRegionsConfig': {'usdPrice': money('USD', usd_anchor), 'eurPrice': money('EUR', eur_anchor),
+                               'newSubscriberAvailability': True},
     }
+
+
+def subscription_body(pricing, item):
+    return {'productId': item['id'], 'listings': _listings(item),
+            # Play allows one legacy-compatible base plan per subscription: the first.
+            'basePlans': [base_plan_body(pricing, p, legacy=i == 0) for i, p in enumerate(plans_of(item))]}
 
 
 def trial_body(package, item, base):
@@ -362,20 +439,29 @@ def _remote_trial(svc, package, product_id, plan_id, offer_id):
         raise
 
 
-def _plan_trial(svc, package, item, body, exists):
-    """The trial's change, if any: create, change its length, or activate."""
+def _plan_trial(svc, package, item, body, exists, qualified=False):
+    """The trial's change, if any: create, change its length, or activate.
+    `item` is one base plan's entry; `qualified` puts the base plan in the
+    change id (several base plans can each have a "free-trial")."""
     if 'trial' not in item:
         return []
-    base = body['basePlans'][0]
+    plan_id = item.get('base_plan', 'monthly')
+    base = next(b for b in body['basePlans'] if b['basePlanId'] == plan_id)
     trial = trial_body(package, item, base)
-    current = _remote_trial(svc, package, item['id'], base['basePlanId'], trial['offerId']) if exists else None
-    change = {'kind': 'trial', 'id': f'{item["id"]}/{trial["offerId"]}', 'product': item['id'],
-              'plan': base['basePlanId'], 'offer': trial['offerId'], 'trial': item['trial'], 'body': trial}
+    current = _remote_trial(svc, package, item['id'], plan_id, trial['offerId']) if exists else None
+    change_id = f'{item["id"]}/{plan_id}/{trial["offerId"]}' if qualified else f'{item["id"]}/{trial["offerId"]}'
+    change = {'kind': 'trial', 'id': change_id, 'product': item['id'],
+              'plan': plan_id, 'offer': trial['offerId'], 'trial': item['trial'], 'body': trial}
     if current is None:
         return [dict(change, action='create')]
     have = [p.get('duration') for p in current.get('phases', [])]
-    if have != [item['trial']]:
-        return [dict(change, action='update', state=current.get('state'), **{'from': have[0] if have else None})]
+    # `base` is region-filled already: a region added to the base plan since the
+    # trial was applied is one the trial does not reach yet.
+    wanted = {c['regionCode'] for c in base['regionalConfigs']}
+    missing = sorted(wanted - {c['regionCode'] for c in current.get('regionalConfigs', [])})
+    if have != [item['trial']] or missing:
+        return [dict(change, action='update', state=current.get('state'), regions_added=missing,
+                     **{'from': have[0] if have else None})]
     if current.get('state') != 'ACTIVE':
         return [dict(change, action='activate', state=current.get('state'))]
     return []
@@ -387,8 +473,12 @@ def _apply_trial(svc, package, version, c):
     if c['action'] == 'create':
         auth.retry(lambda: offers.create(regionsVersion_version=version, body=c['body'], **ids), c['id'])
     elif c['action'] == 'update':
+        # The body is built from the region-filled base plan, so every region
+        # in regions_added is in the offer and in its free phase.
         auth.retry(lambda: offers.patch(updateMask=TRIAL_MASK, regionsVersion_version=version,
                                         body=c['body'], **ids), c['id'])
+        if c.get('state') == 'ACTIVE':
+            return
     auth.retry(lambda: offers.activate(body=dict(ids), **ids), f'activate {c["id"]}')
 
 
@@ -703,22 +793,50 @@ def plan(svc, package, data, now=None):
     for item in data.get('subscription', []):
         body = subscription_body(pricing, item)
         current = subs.get(item['id'])
-        plan_id = body['basePlans'][0]['basePlanId']
-        base = next((b for b in (current or {}).get('basePlans', []) if b.get('basePlanId') == plan_id), {})
-        body['basePlans'][0]['regionalConfigs'] = fill_regions(
-            body['basePlans'][0]['regionalConfigs'], base.get('regionalConfigs'), converted(item['usd']),
-            pricing, item['usd'], {'newSubscriberAvailability': True})
-        keep_unmodelled(body['basePlans'][0], base, skip=('state',))
-        offer_changes += _plan_trial(svc, package, item, body, exists=current is not None)
+        remote = {b.get('basePlanId'): b for b in (current or {}).get('basePlans', []) or []}
+        entries = plans_of(item)
+        # Play allows one legacy-compatible base plan: keep the one it already has.
+        legacy_on_play = [pid for pid, b in remote.items()
+                          if (b.get('autoRenewingBasePlanType') or {}).get('legacyCompatible')]
+        if legacy_on_play:
+            for plan_body in body['basePlans']:
+                plan_body['autoRenewingBasePlanType']['legacyCompatible'] = plan_body['basePlanId'] in legacy_on_play
+        details = []
+        for entry, plan_body in zip(entries, body['basePlans']):
+            plan_id = plan_body['basePlanId']
+            base = remote.get(plan_id, {})
+            plan_body['regionalConfigs'] = fill_regions(
+                plan_body['regionalConfigs'], base.get('regionalConfigs'), converted(entry['usd']),
+                pricing, entry['usd'], {'newSubscriberAvailability': True})
+            keep_unmodelled(plan_body, base, skip=('state',))
+            offer_changes += _plan_trial(svc, package, entry, body, exists=plan_id in remote,
+                                         qualified=len(entries) > 1)
+            prices = _price_diff(base.get('regionalConfigs'), plan_body['regionalConfigs'], 'price')
+            if plan_id not in remote:
+                action = 'create'
+            elif prices or base.get('state') != 'ACTIVE':
+                action = 'update'
+            else:
+                action = 'keep'
+            details.append({'id': plan_id, 'action': action, 'prices': prices, 'state': base.get('state')})
+        plan_ids = [d['id'] for d in details]
         if current is None:
-            changes.append({'kind': 'subscription', 'id': item['id'], 'action': 'create', 'body': body})
+            changes.append({'kind': 'subscription', 'id': item['id'], 'action': 'create',
+                            'base_plans': plan_ids, 'body': body})
             continue
-        prices = _price_diff(base.get('regionalConfigs'), body['basePlans'][0]['regionalConfigs'], 'price')
         listing = [l for l in body['listings'] if l not in current.get('listings', [])]
-        if prices or listing or base.get('state') != 'ACTIVE':
+        changed = [d for d in details if d['action'] != 'keep']
+        if changed or listing:
+            # Play's own base plans the file does not name ride along untouched.
+            body['basePlans'] += [b for pid, b in remote.items() if pid not in plan_ids]
+            if len(details) == 1:
+                prices = dict(details[0]['prices'])
+            else:
+                prices = {f'{d["id"]}/{r}': v for d in changed for r, v in d['prices'].items()}
             changes.append({'kind': 'subscription', 'id': item['id'], 'action': 'update', 'prices': prices,
                             'listings': [l['languageCode'] for l in listing],
-                            'state': base.get('state'), 'body': body})
+                            'state': next((d['state'] for d in details if d['state'] != 'ACTIVE'), 'ACTIVE'),
+                            'base_plans': plan_ids, 'plans': changed, 'body': body})
     # Offers last: apply needs their product and purchase option in place first.
     declared = data.get('regions_version', DEFAULT_REGIONS_VERSION)
     if seen and seen[0] and seen[0] != declared:
@@ -757,11 +875,11 @@ def apply(svc, package, data, changes):
                 auth.retry(lambda: mono.subscriptions().patch(
                     packageName=package, productId=c['id'], updateMask='listings,basePlans',
                     regionsVersion_version=version, body=body), c['id'])
-            plan_id = body['basePlans'][0]['basePlanId']
-            auth.retry(lambda: mono.subscriptions().basePlans().activate(
-                packageName=package, productId=c['id'], basePlanId=plan_id,
-                body={'packageName': package, 'productId': c['id'], 'basePlanId': plan_id}),
-                f'activate {c["id"]}/{plan_id}')
+            for plan_id in c['base_plans']:
+                auth.retry(lambda: mono.subscriptions().basePlans().activate(
+                    packageName=package, productId=c['id'], basePlanId=plan_id,
+                    body={'packageName': package, 'productId': c['id'], 'basePlanId': plan_id}),
+                    f'activate {c["id"]}/{plan_id}')
 
 
 def convert(svc, package, amount, currency='USD', versions=None):
