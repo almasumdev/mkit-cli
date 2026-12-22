@@ -42,7 +42,7 @@ Everything else, when it helps the task: `doctor`, `status`, `version`,
 `products plan`, `remoteconfig plan`, `whatsnew check`, `datasafety check`,
 `stats`, `vitals`, `crashes`, `reviews list`, `aso rank`, `aso score`,
 `config show`, `testers show`, `products list`, `prices convert`,
-`firebase sha`, `remoteconfig versions`, `testflight builds`.
+`firebase sha`, `firebase play-sha`, `remoteconfig versions`, `testflight builds`.
 
 `run` builds and installs on a device (Android, or an iPhone or simulator
 with `-i`): only when the user wants the app on a device, and only on the
@@ -52,6 +52,21 @@ With both `[play]` and `[appstore]`, `deploy`, `promote` and `reviews reply`
 reach both stores unless `--platform` names one: say which stores in step 1.
 
 `studio` opens a window on the user's screen: only when they ask for it.
+
+## Git branches
+
+Read `mkit guide branches` before creating, merging or deleting a branch in an
+app repo. It works in any app, with no feature switched on.
+
+## Set up or update a project
+
+1. Run `mkit init` only for a new project. Read `mkit features --json` and `mkit guide setup`. If the owner names a preset or says `full`, use `mkit use apply --preset NAME` and skip questions.
+2. Ask the owner **Which company?** before any feature question, also when a preset is named, whenever `mkit company list` shows profiles (`mkit use questions --json` returns it as `company`: each profile plus New company). Never guess the company from another project, the folder, the package name or the last command, and do not preselect one. An app of another company is never a hint. Bind the answer with `mkit company bind ID`, or pass `--company ID` to `mkit use apply`. For New company run `mkit company new ID --json`, ask its questions one by one, then run it again with `--set` for each answer and `--write`. On a machine with no profiles, skip this step. An app that names no company is refused by every command that touches identity, keys, a store or a release.
+3. For regular setup, run `mkit use questions --json`. Ask the owner with your checkbox tool (`multiSelect`), up to four questions per call. Use each page's one to three options plus All. Follow More as a page link. All uses `all.select` across the level. Defaults and evidence are suggestions. Never decide for the owner.
+4. Ask groups first, then run the same command with `--level ID` for each chosen group. Ask modules, then offer rules for each chosen module with children. All completes that branch. Pass only final choices, using the module ID for all its rules.
+5. Preview `mkit use apply --select IDS --dry-run` or the preset command with `--dry-run`. Include any `--exclude IDS`. Show the diff, then repeat with `--write` in place of `--dry-run`. Use `minimal-v1` for an explicitly empty setup.
+6. For updates, run `mkit use update --json`. Show migrations and the diff. If the preset covers all additions, run `mkit use update --yes`. Otherwise ask only the new choices using the same pages and `use questions --for update --level ID --json`. Preview `mkit use update --select IDS --dry-run`, then use `--write`. Omit `--select` if the owner declines all additions.
+7. Run `mkit use validate` and `mkit features --json`. Consult command schemas and selected guides. Leave disabled features alone. Setup never authorizes a release.
 
 ## Discover, don't guess
 
@@ -86,6 +101,18 @@ stderr has one JSON event per line (`step`, `done`, `detail`, `warn`,
 | 6 | needs confirmation | stop and ask the user |
 | 7 | done, with skipped steps | report what `skipped` lists |
 | 10 | plan found differences | show the diff |
+
+## The UI kit
+
+A Compose app with selected kit modules or a legacy `[ui]` table carries the shared UI kit as
+source in `app/src/main/java/mkit/ui`.
+
+- That folder is generated. Never edit it in an app: `mkit ui check` reports a
+  hand edit and `mkit deploy` stops on one.
+- To change the kit, change it in mkit (`src/mkit/data/ui/compose`), then run
+  `mkit ui sync --dry-run` and review the plan before `mkit ui sync` in the app.
+- `mkit ui check --lint` lists the rule breaks. `mkit guide ui` is the standard
+  the kit follows.
 
 ## Changing mkit itself
 

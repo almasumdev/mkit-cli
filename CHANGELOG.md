@@ -7,6 +7,66 @@ it rather than doing the wrong thing.
 
 ## Unreleased
 
+## 0.16.0 - 2026-12-23
+
+Everything since 0.8.0. Existing projects keep working without changes: the new
+tables and keys are all optional, except for the two changes listed first.
+
+**Changed behaviour**
+
+- `deploy`, `promote` and `rollout` no longer cancel changes that Play has in
+  review. They stop with `CHANGES_IN_REVIEW` (exit 5) and commit nothing. Pass
+  `--in-review cancel` to cancel the review and send everything again, which is
+  what used to happen by itself.
+- `mkit promote prod` first checks that the production track targets a country,
+  and stops with exit 6 (`PRODUCTION_NO_COUNTRIES`) when it has none.
+
+**Pick the features a project uses.** A `[use]` table in `mkit.toml` chooses
+features by group, module or rule. `mkit features` shows what is on,
+`mkit use apply --dry-run` previews a change and `mkit use update` reviews new
+choices after an engine update. Without the table nothing changes. See
+`mkit guide setup`.
+
+**Company profiles.** One machine can hold the apps of several developer accounts
+without mixing them. A profile is `~/.mkit/companies/<id>.toml` plus `<id>.env`,
+and an app names it with `company = "<id>"`. Before a command touches a store,
+Firebase or a key, mkit checks that the package, service accounts and projects
+belong to that company, and refuses when they do not. New commands:
+`mkit company list|show|new|bind|migrate|check`. A machine without a profile
+behaves as before.
+
+**A shared Jetpack Compose UI kit.** With a `[ui]` table, `mkit ui sync` copies the
+kit into the app as source and `mkit ui check` finds hand edits (`--lint` adds UI
+findings). It has rows, buttons, dialogs, sheets, notices, theme and language
+pickers, an About page, update rows and a Pro page, and they adapt to big text and
+small screens. An app can take single modules, or stay on an older kit with
+`[ui] line`. A deploy stops when a synced kit file was edited by hand.
+
+**Products and prices**
+
+- Prices per country level (`[pricing.levels]`, `usd_by_level`) and exact local
+  prices (`[product.prices]`, `[subscription.prices]`).
+- Intro prices on a base plan: `intro_usd`, `intro_period`, `intro_id`.
+- Offers that end at an exact price: `price_usd`, `price_usd_by_level`, `prices`.
+- `state = "inactive"` switches a base plan off and keeps it off.
+- `[pricing] ending = "9"`, in finer steps than `"99"`. Endings are now worked out
+  from Play's exact conversion, so some prices differ by one step from 0.8.0.
+  Read `mkit products plan` before you apply.
+
+**Releases and builds**
+
+- `mkit promote --notes whatsnew` takes the notes from the what's new files.
+- `mkit promote` says "sent for review" when that is what happened, not "live".
+- `app.dart_defines` reach every Flutter build mkit makes, and `app.flutter_sdk` pins
+  the SDK it uses.
+- `mkit firebase play-sha` finds the Play App Signing key by itself, and
+  `mkit firebase sha-add --play` registers it.
+- `--hold-review` stops with `HOLD_REVIEW_REFUSED` when Play does not allow it,
+  and commits nothing.
+- `mkit run -l` and `mkit logs`: Shift+R restarts at once on macOS and Linux.
+
+**Guides.** New: `setup` and `branches`. `mkit guide ui` is now a full UI standard.
+
 ## 0.8.0 - 2026-12-11
 
 **Hold a Play change before review.** The new global flag `--hold-review` (or

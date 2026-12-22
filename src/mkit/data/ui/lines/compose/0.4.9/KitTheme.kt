@@ -1,0 +1,176 @@
+package mkit.ui
+
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Typography
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.lightColorScheme
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.ReadOnlyComposable
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+
+/**
+ * The few words the kit itself needs. Every other label comes from the caller, so the kit has no
+ * resources and no strings of its own.
+ *
+ * @param back content description of the page bar's back arrow
+ * @param close content description of a close X
+ * @param star content description of star n of 5 ("3 stars")
+ * @param seePro the Pro banner's pill when the price is not loaded ("See Pro"); the default is English,
+ *   so an app passes its own translation
+ */
+@Immutable
+class KitStrings(
+    val back: String,
+    val close: String,
+    val star: (Int) -> String,
+    val seePro: String = "See Pro",
+)
+
+val LocalKitStrings = staticCompositionLocalOf<KitStrings> {
+    error("KitTheme is missing: wrap the content in KitTheme(colors, strings, fontFamily) { }")
+}
+
+/** Short reads of the kit's locals: `Kit.colors.page`, `Kit.type.title`, `Kit.strings.back`. */
+object Kit {
+    val colors: KitColors
+        @Composable @ReadOnlyComposable get() = LocalKitColors.current
+    val type: KitTypography
+        @Composable @ReadOnlyComposable get() = LocalKitType.current
+    val strings: KitStrings
+        @Composable @ReadOnlyComposable get() = LocalKitStrings.current
+
+    /** How much space the screen has: the tier, short window and flags. See [KitRoom]. */
+    val room: KitRoom
+        @Composable @ReadOnlyComposable get() = LocalKitRoom.current
+
+    /** The spacing tokens for the current tier. */
+    val space: KitSpacing
+        @Composable @ReadOnlyComposable get() = LocalKitRoom.current.space
+}
+
+/**
+ * Provides the kit's colours, strings and text styles, and wraps a [MaterialTheme] whose colour
+ * scheme is derived from [colors], so Material components inside (Switch, ripple, text selection)
+ * look right without their own colours.
+ *
+ * [room] is measured from the window and the font scale; an app or a test passes one to force it.
+ * At Tight the display titles (page bar, sheet, About) are capped at 1.5x their 1x size.
+ */
+@Composable
+fun KitTheme(
+    colors: KitColors,
+    strings: KitStrings,
+    fontFamily: FontFamily = FontFamily.Default,
+    room: KitRoom? = null,
+    content: @Composable () -> Unit,
+) {
+    val configuration = LocalConfiguration.current
+    val density = LocalDensity.current
+    val measured = room ?: with(density) {
+        val growth = 15.sp.toDp().value / 15f
+        KitRoom.of(configuration.screenWidthDp.toFloat(), configuration.screenHeightDp.toFloat(), growth)
+    }
+    // At Tight a 22sp title would be more than 33dp; shrink the display styles so it is exactly 33dp.
+    val display = with(density) {
+        if (measured.tier == RoomTier.Tight && 22.sp.toDp() > 33.dp) 33.dp.toSp().value / 22f else 1f
+    }
+    val type = remember(fontFamily, display) { KitTypography(fontFamily, display) }
+    val scheme = remember(colors) { materialScheme(colors) }
+    val typography = remember(type) { materialTypography(type) }
+    CompositionLocalProvider(
+        LocalKitColors provides colors,
+        LocalKitStrings provides strings,
+        LocalKitType provides type,
+        LocalKitRoom provides measured,
+    ) {
+        MaterialTheme(colorScheme = scheme, typography = typography, content = content)
+    }
+}
+
+private fun materialScheme(c: KitColors) = if (c.dark) {
+    darkColorScheme(
+        primary = c.primary,
+        onPrimary = c.onPrimary,
+        primaryContainer = c.wash,
+        onPrimaryContainer = c.primaryInk,
+        secondary = c.primary,
+        onSecondary = c.onPrimary,
+        secondaryContainer = c.wash,
+        onSecondaryContainer = c.primaryInk,
+        tertiary = c.primary,
+        onTertiary = c.onPrimary,
+        background = c.page,
+        onBackground = c.ink,
+        surface = c.card,
+        onSurface = c.ink,
+        surfaceVariant = c.surfaceVariant,
+        onSurfaceVariant = c.sub,
+        surfaceTint = c.primary,
+        outline = c.outline,
+        outlineVariant = c.edge,
+        error = c.error,
+        onError = c.onError,
+        scrim = c.scrim,
+        surfaceBright = c.card,
+        surfaceDim = c.page,
+        surfaceContainerLowest = c.page,
+        surfaceContainerLow = c.card,
+        surfaceContainer = c.card,
+        surfaceContainerHigh = c.card,
+        surfaceContainerHighest = c.surfaceVariant,
+    )
+} else {
+    lightColorScheme(
+        primary = c.primary,
+        onPrimary = c.onPrimary,
+        primaryContainer = c.wash,
+        onPrimaryContainer = c.primaryInk,
+        secondary = c.primary,
+        onSecondary = c.onPrimary,
+        secondaryContainer = c.wash,
+        onSecondaryContainer = c.primaryInk,
+        tertiary = c.primary,
+        onTertiary = c.onPrimary,
+        background = c.page,
+        onBackground = c.ink,
+        surface = c.card,
+        onSurface = c.ink,
+        surfaceVariant = c.surfaceVariant,
+        onSurfaceVariant = c.sub,
+        surfaceTint = c.primary,
+        outline = c.outline,
+        outlineVariant = c.edge,
+        error = c.error,
+        onError = c.onError,
+        scrim = c.scrim,
+        surfaceBright = c.card,
+        surfaceDim = c.page,
+        surfaceContainerLowest = c.page,
+        surfaceContainerLow = c.card,
+        surfaceContainer = c.card,
+        surfaceContainerHigh = c.card,
+        surfaceContainerHighest = c.surfaceVariant,
+    )
+}
+
+private fun materialTypography(t: KitTypography) = Typography().run {
+    copy(
+        titleLarge = t.dialogTitle,
+        titleMedium = t.title,
+        titleSmall = t.title,
+        bodyLarge = t.dialogBody,
+        bodyMedium = t.dialogBody,
+        bodySmall = t.subtitle,
+        labelLarge = t.button,
+        labelMedium = t.chip,
+        labelSmall = t.chip,
+    )
+}

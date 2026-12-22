@@ -15,6 +15,8 @@ Risk classes, lowest first:
 """
 from dataclasses import dataclass, field
 
+from .catalog import command_id, TARGETS
+
 RISKS = ('read', 'plan', 'write', 'publish')
 
 
@@ -30,6 +32,7 @@ class Arg:
     default: object = None
     nargs: str | None = None
     repeat: bool = False           # flag that may be given more than once
+    csv: bool = False              # option whose values may be spaced, comma separated or repeated
 
     def schema(self):
         json_type = {str: 'string', int: 'integer', float: 'number'}.get(self.type, 'string')
@@ -68,6 +71,8 @@ class Command:
             'summary': self.summary,
             'risk': self.risk,
             'needs': list(self.needs),
+            'selection': command_id(self.name),
+            'targets': TARGETS.get(self.name, {}),
             'needs_project': self.needs_project,
             'confirm': self.risk == 'publish',
             'dry_run': self.dry_run,

@@ -23,6 +23,10 @@ with no --platform named: when this Mac cannot sign for the team, iOS is
 skipped with a warning and Android ships, as it does on a machine without
 Xcode (--strict, or naming the platform, makes it a failure instead).
 
+With a [ui] table in mkit.toml, deploy first checks the synced UI kit against
+mkit-ui.lock: a hand-edited, missing or extra kit file stops it (KIT_EDITED)
+before the bump, any build or any upload. Lint findings never block.
+
 A failure before any store accepts the build undoes the bump commit (only if
 it is still HEAD) and nothing ships. Once one store has it the build is live,
 so later failures warn and the bump stays: the repo must keep tracking what
@@ -34,17 +38,25 @@ validated and discarded, and App Store Connect's own validation of the IPA
 without uploading it. No git commits (the version file is put back), no rules,
 no Firestore write, no message.
 """
-import os
+import contextlib
 import re
+import shutil
+import tempfile
+from pathlib import Path
 
-from .. import hooks, kinds, notify, platforms, safety, toolchain
+from .. import company, hooks, kinds, notify, optional, platforms, safe_env, safety, toolchain, uikit
 from ..cloud import appstore, auth, firebase, play
-from ..errors import PARTIAL, MkitError, UsageError
+from ..errors import PARTIAL, CredentialMissing, MkitError, UsageError
 from ..git import BUMP_PREFIX, Repo
 from ..registry import Arg, command, group
 
+_LOCAL = optional.load('local_extras')
 TRACK_CHOICES = ('internal', 'closed', 'open', 'prod')
+MANAGED_NOTE = 'managed publishing: publish by hand after approval'
 LEVELS = ('major', 'minor', 'patch', 'none')
+IN_REVIEW = Arg('in_review', 'Play: when changes are already in review (a declaration, for example), '
+                'error stops, cancel cancels them and sends everything again',
+                choices=tuple(play.IN_REVIEW_MODES), default='error')
 
 
 def feature_ready(ctx, feature, secret=None, extra=None):
@@ -71,6 +83,20 @@ def _reason(error):
     return f'{error.message.rstrip(".")}. {error.hint}' if error.hint else error.message
 
 
+def _prepare_production(ctx, out, held):
+    """What a release to production needs before Play takes it. Play refuses (403) a release to a track that
+    targets no countries, so with none it stops here with exit 6. Returns True when managed publishing was
+    turned on for this release. A dry run only reports."""
+    have = play.production_countries(ctx)
+    if have is not None and not have['countries'] and not have['rest_of_world']:
+        if ctx.dry_run:
+            out.warn('the production track targets no countries: Play will refuse this release. '
+                     + (_LOCAL.COUNTRIES_ADVICE if _LOCAL else play.COUNTRIES_BY_HAND))
+        elif not (_LOCAL and _LOCAL.set_countries(ctx, out)):
+            raise play.no_countries(ctx)
+    return bool(_LOCAL) and _LOCAL.managed_publishing(ctx, out, held)
+
+
 def parse_percent(text):
     if text is None:
         return None
@@ -88,6 +114,13 @@ def _rules_extra(ctx):
     except MkitError:
         return False, 'firebase CLI not found on PATH'
     return True, None
+
+
+def _check_notification(ctx):
+    data = ctx.secrets.json('TELEGRAM')
+    if not (data.get('bot_token') and data.get('chat_id')):
+        raise CredentialMissing('TELEGRAM needs bot_token and chat_id', code='BAD_TELEGRAM',
+                                hint='Check MKIT_TELEGRAM_JSON_BASE64.')
 
 
 def _listing_url(ctx):
@@ -115,6 +148,12 @@ def version_label(kind, moved):
 
 
 
+def _require_clean_tree(repo):
+    if repo.dirty():
+        raise UsageError('release.git.snapshot is off. Commit or stash pending changes before deploy.',
+                         code='DIRTY_TREE')
+
+
 def _notes_written_for_this_release(repo, project):
     """A note left as it was at the last release describes that release, not this one."""
     last = repo.last_release()
@@ -123,6 +162,20 @@ def _notes_written_for_this_release(repo, project):
                          code='WHATSNEW_UNCHANGED',
                          hint="Write this release's changes in store/whatsnew first, or pass "
                               '--same-notes to ship them again on purpose.')
+
+
+def _seal_ipa(project, ipa, expected, stack):
+    """The IPA that gets uploaded. With no company: the file as built. Bound: a private copy, made
+    after every hook has run and checked as the copy, so nothing can swap the file between the check
+    and the upload. The folder is removed when `stack` closes."""
+    if not safe_env.bound(project):
+        return ipa
+    folder = Path(tempfile.mkdtemp(prefix='mkit-ipa-'))
+    stack.callback(shutil.rmtree, folder, True)
+    sealed = folder / Path(ipa).name
+    shutil.copy2(ipa, sealed)
+    safe_env.require_ipa(project, sealed, expected)
+    return sealed
 
 
 def _where(android, ios, track):
@@ -181,7 +234,7 @@ def _what_to_test(ctx, client, name, code, notes):
                Arg('track', 'Play track to release to', choices=TRACK_CHOICES, default='internal'),
                Arg('rollout', 'Play production only: staged rollout percentage, e.g. 20'),
                Arg('same_notes', 'ship the release note unchanged from the last release', kind='flag'),
-               platforms.ARG),
+               IN_REVIEW, platforms.ARG),
          examples=('mkit deploy', 'mkit deploy minor', 'mkit deploy --dry-run',
                    'mkit deploy --platform ios', 'mkit deploy none --platform ios',
                    'mkit deploy --yes --confirm com.example.app'),
@@ -190,12 +243,15 @@ def _what_to_test(ctx, client, name, code, notes):
                      'need macOS with Xcode; on another machine, or a Mac that cannot sign for the '
                      'team, an app with both stores ships Android and skips iOS with a warning. `none` releases the version already in '
                      'the file without a bump commit: to send a store the version the other one '
-                     'already has.')
+                     'already has. Play refuses to commit while changes are in review (a '
+                     'declaration, for example) unless --in-review cancel says to cancel them. '
+                     'Owned kit edits and missing selected files block deploy before the bump. '
+                     'Review `mkit ui sync --dry-run` before syncing.')
 def deploy(ctx, args):
     out, project = ctx.out, ctx.project
     kind = kinds.for_project(project)
     repo = Repo(project.root)
-    stores = platforms.chosen(project, args.platform)
+    stores = platforms.chosen(project, args.platform, 'deploy')
     android, ios = 'android' in stores, 'ios' in stores
     rollout = parse_percent(args.rollout)
     if rollout and args.track != 'prod':
@@ -215,17 +271,34 @@ def deploy(ctx, args):
     where = _where(android, ios, args.track)
     subtitle = (f'{args.level} bump to {where}' if bump else f'{where}, no bump') \
         + (' (dry run)' if ctx.dry_run else '')
-    out.start(f'{project.name} deploy', 7 + 2 * (android + ios), subtitle)
+    legacy = not project.has('use')
+    snapshot = project.allows('release.git.snapshot')
+    rules = legacy or project.runs('firebase.rules.deploy')
+    doc = legacy or project.runs('firebase.update-doc.deploy')
+    notify_step = project.runs('release.notify') or project.runs('release.hooks')
+    push = project.allows('release.git.push')
+    final_steps = [name for name, enabled in [('Update doc', doc), ('Notify', notify_step), ('Push', push)]
+                   if enabled]
+    steps = 2 + snapshot + bool(rules) + len(final_steps)
+    out.start(f'{project.name} deploy', steps + 2 * (android + ios), subtitle)
 
     # 1 -------------------------------------------------------------- preflight
     out.step('Preflight')
+    company.preflight(ctx)   # before the snapshot, the bump and any upload; once per run
     if not repo.is_repo():
         raise MkitError(f'{project.root} is not a git repository', code='NO_GIT')
+    if not snapshot:
+        _require_clean_tree(repo)
+    kit_checked = project.has('ui') if legacy else project.selection.gate
+    if kit_checked:
+        # Hand-edited kit files stop the release before any bump, build or upload.
+        # Lint findings never block; only the lock hashes do.
+        uikit.require_clean(project)
     if ios_skipped:
         skip_or_fail(ctx, 'iOS release', ios_skipped)
     jdk = None
     if android:
-        ctx.secrets.json(auth.PLAY)  # required: fails now with the exact key to add
+        auth.credentials(ctx, auth.PLAY, [auth.SCOPE_PUBLISHER])
         if not kind.signing_file():
             raise MkitError('no signing config found (key.properties / keystore.properties)',
                             code='NO_SIGNING', hint='Put the release keystore config in place, or set '
@@ -237,15 +310,46 @@ def deploy(ctx, args):
     if ios:
         client, asc_app = _ios_preflight(ctx, kind)
     notes = play.release_notes(project)
-    play.check_note_style(notes)
-    if notes and not args.same_notes:
+    if project.allows('release.checks.note-style'):
+        play.check_note_style(notes)
+    if project.allows('release.checks.notes-changed') and notes and not args.same_notes:
         _notes_written_for_this_release(repo, project)
-    rules_ok, rules_why = feature_ready(ctx, 'firebase', auth.FIREBASE, lambda: _rules_extra(ctx))
-    doc_ok, doc_why = feature_ready(ctx, 'firebase', auth.FIREBASE,
-                                    lambda: (bool(project.get('firebase.update_doc')), None))
-    tg_ok, tg_why = feature_ready(ctx, 'notify.telegram', 'TELEGRAM')
+    rules_ok = doc_ok = tg_ok = False
+    rules_why = doc_why = tg_why = None
+    if rules:
+        rules_ok, rules_why = feature_ready(ctx, 'firebase', auth.FIREBASE, lambda: _rules_extra(ctx))
+    if doc:
+        doc_ok, doc_why = feature_ready(ctx, 'firebase', auth.FIREBASE,
+                                        lambda: (bool(project.get('firebase.update_doc')), None))
+    if project.runs('release.notify'):
+        tg_ok, tg_why = feature_ready(ctx, 'notify.telegram', 'TELEGRAM')
+        if not legacy or (ctx.strict and project.has('notify.telegram')):
+            _check_notification(ctx)
+            if not tg_ok:
+                raise MkitError(tg_why or 'Configure notify.telegram', code='STEP_SKIPPED')
+
+    # Legacy tables can enable only one Firebase step. Retain the original
+    # skip reasons for optional steps, but surface strict failures now.
+    if not legacy and (rules or doc) and not ctx.secrets.has(auth.FIREBASE):
+        ctx.secrets.json(auth.FIREBASE)
+    if rules and not rules_ok and (not legacy or (ctx.strict and rules_why)):
+        raise MkitError(rules_why or 'Enable firebase.rules', code='STEP_SKIPPED')
+    if doc and not doc_ok and (not legacy or (ctx.strict and doc_why)):
+        raise MkitError(doc_why or 'Set firebase.update_doc', code='STEP_SKIPPED')
+    if rules_ok:
+        firebase.rules_preflight(ctx)
+    elif doc_ok:
+        firebase.project_id(ctx)
+    if doc_ok:
+        firebase.validate_document_path(ctx)
+    if rules_ok or doc_ok:
+        auth.credentials(ctx, auth.FIREBASE, [auth.SCOPE_DATASTORE] if doc_ok else [auth.SCOPE_CLOUD])
+
     hooks.run(ctx, 'pre_deploy', version_name=old_name, version_code=old_code)
+    if kit_checked:
+        uikit.require_clean(project)
     out.done('; '.join(([f'JDK {toolchain.java_major(jdk)}'] if jdk else [])
+                       + (['UI kit matches mkit-ui.lock'] if kit_checked else [])
                        + ([f'App Store Connect: {asc_app["name"]}'] if ios else [])
                        + [f"{len(notes)} what's new locale(s)"]))
 
@@ -259,13 +363,15 @@ def deploy(ctx, args):
                    + [f'from {old_name} ({old_code})' if bump else 'no version bump'])
 
     # 2-3 ----------------------------------------------------------- git + bump
-    out.step('Snapshot pending changes')
-    if ctx.dry_run:
-        out.done('dry run: nothing committed')
+    if snapshot:
+        out.step('Snapshot pending changes')
+        if ctx.dry_run:
+            out.done('dry run: nothing committed')
+        else:
+            dirty = repo.snapshot()
+            out.done('clean' if not dirty else f'{dirty} file(s) committed')
     else:
-        dirty = repo.snapshot()
-        out.done('clean' if not dirty else f'{dirty} file(s) committed')
-
+        _require_clean_tree(repo)  # A pre-deploy hook may have changed the index.
     out.step('Bump version')
     version_file = kind.version.path
     original = version_file.read_bytes()
@@ -286,25 +392,27 @@ def deploy(ctx, args):
               'platforms': (['android'] if android else []) + (['ios'] if ios else []),
               'dry_run': ctx.dry_run}
     stage = 'preflight'
+    sealed = contextlib.ExitStack()   # private copies of the IPA, removed when the release is over
     shipped = []  # the stores that have accepted this build
     try:
         # 4 ---------------------------------------------------------- rules
-        stage = 'Firestore rules'
-        out.step('Deploy Firestore rules')
-        if ctx.dry_run and rules_ok:
-            out.detail('dry run: not deployed')
-        elif rules_ok:
-            fb_project, targets = firebase.deploy_rules(ctx)
-            result['rules'] = {'project': fb_project, 'targets': targets}
-        elif rules_why:
-            skip_or_fail(ctx, 'Firestore rules', rules_why)
-        out.done()
+        if rules:
+            stage = 'Firestore rules'
+            out.step('Deploy Firestore rules')
+            if ctx.dry_run and rules_ok:
+                out.detail('dry run: not deployed')
+            elif rules_ok:
+                fb_project, targets = firebase.deploy_rules(ctx)
+                result['rules'] = {'project': fb_project, 'targets': targets}
+            elif rules_why:
+                skip_or_fail(ctx, 'Firestore rules', rules_why)
+            out.done()
 
         # 5 ---------------------------------------------------------- builds, all before any upload
         if android:
             stage = 'the build'
             out.step('Build release bundle')
-            built = kind.bundle(dict(os.environ, JAVA_HOME=jdk))
+            built = kind.bundle(safe_env.build_env(ctx, JAVA_HOME=jdk))
             if not ios:
                 hooks.run(ctx, 'post_build', version_name=name, version_code=code)
             out.done(', '.join(f'{m.label} {m.aab.stat().st_size / 1_000_000:.1f} MB' for m in built))
@@ -312,7 +420,7 @@ def deploy(ctx, args):
             stage = 'the iOS build'
             out.step('Build iOS app')
             try:
-                ipa = kind.build_ipa(dict(os.environ))
+                ipa = kind.build_ipa(safe_env.build_env(ctx))
                 if ipa is None:
                     out.detail('flutter could not sign the IPA; exporting with the App Store Connect key')
                     ipa = appstore.export_ipa(ctx, kind)
@@ -328,6 +436,10 @@ def deploy(ctx, args):
                 out.skip('iOS release', f'{e.message} {e.hint} Then give TestFlight this version '
                                         'with `mkit deploy none --platform ios`.')
             hooks.run(ctx, 'post_build', version_name=name, version_code=code)
+            if ipa is not None:
+                # Whatever the build and the hooks left in the IPA folder, it must be this app's: the
+                # copy that is checked here is the file that is uploaded.
+                ipa = _seal_ipa(project, ipa, asc_app['bundleId'], sealed)
             out.done(f'{ipa.name} {ipa.stat().st_size / 1_000_000:.1f} MB' if ipa else 'skipped')
 
         # 6 ---------------------------------------------------------- uploads
@@ -335,7 +447,8 @@ def deploy(ctx, args):
             stage = 'the Play upload'
             out.step(f'Upload to Play ({play.label(play.track_id(args.track))})')
             uploads = play.upload_release(ctx, kind, args.track, notes=notes, dry_run=ctx.dry_run,
-                                          rollout=rollout, release_name=name)
+                                          rollout=rollout, release_name=name,
+                                          in_review=play.IN_REVIEW_MODES[args.in_review])
             result['uploads'] = uploads
             result['held'] = play.hold_review(ctx) and not ctx.dry_run
             if not ctx.dry_run:
@@ -368,22 +481,24 @@ def deploy(ctx, args):
                 out.done()
     except BaseException as error:
         # BaseException: Ctrl+C during a build must undo the bump too.
+        sealed.close()
         if ctx.dry_run:
             version_file.write_bytes(original)
         elif shipped:
             raise  # live on a store: the bump is what shipped and stays
         elif bump_head and repo.undo(bump_head):
             out.warn('version bump commit undone; nothing was released')
-        if not ctx.dry_run and isinstance(error, Exception):
+        if project.allows('release.notify') and not ctx.dry_run and isinstance(error, Exception):
             notify.send(ctx, notify.message(ctx, version, f'<b>Deploy failed</b> at {notify.esc(stage)}',
                                             [('Branch', repo.branch()), ('Error', getattr(error, 'message', str(error))[:300])]))
         if isinstance(error, Exception) and not isinstance(error, MkitError):
             raise auth.translate(error, 'Play') from None
         raise
 
+    sealed.close()
     if ctx.dry_run:
         version_file.write_bytes(original)
-        for step in ('Update doc', 'Notify', 'Push'):
+        for step in final_steps:
             out.step(step)
             out.detail('dry run: not done')
             out.done()
@@ -400,39 +515,42 @@ def deploy(ctx, args):
     # calling itself a bug in mkit.
     reached = _where('android' in shipped, 'ios' in shipped, args.track)
     held = 'android' in shipped and play.hold_review(ctx)
-    out.step('Publish update doc')
-    try:
-        if doc_ok:
-            result['update_doc'] = firebase.publish_version(ctx, name, code)
-            out.detail(result['update_doc'])
-        elif doc_why:
-            skip_or_fail(ctx, 'Update doc', doc_why)
-    except Exception as e:
-        out.warn(f'update doc not written: {getattr(e, "message", None) or e}. '
-                 f'Re-run: mkit config set --latest')
-        ctx.exit_code = PARTIAL
-    out.done()
+    if doc:
+        out.step('Publish update doc')
+        try:
+            if doc_ok:
+                result['update_doc'] = firebase.publish_version(ctx, name, code)
+                out.detail(result['update_doc'])
+            elif doc_why:
+                skip_or_fail(ctx, 'Update doc', doc_why)
+        except Exception as e:
+            out.warn(f'update doc not written: {getattr(e, "message", None) or e}. '
+                     f'Re-run: mkit config set --latest')
+            ctx.exit_code = PARTIAL
+        out.done()
 
-    out.step('Notify')
-    if tg_ok:
-        # Both links on an internal release: testers open the first, and the
-        # second is where it lands once promoted.
-        sent = notify.send(ctx, notify.message(
-            ctx, version, f'Released to {reached}' + (' (held, not sent for review)' if held else ''),
-            [('Branch', repo.branch()), ('Commit', repo.head()),
-             ('Internal test', project.get('play.internal_testing_url')
-              if android and args.track == 'internal' else None),
-             ('Play Store', _listing_url(ctx) if android else None),
-             ('TestFlight', f'build {code}' if 'ios' in shipped else None)]))
-        result['notified'] = sent
-    elif tg_why:
-        skip_or_fail(ctx, 'Notify', tg_why)
-    try:
-        hooks.run(ctx, 'post_deploy', version_name=name, version_code=code)
-    except Exception as e:
-        out.warn(f'post_deploy hook failed: {getattr(e, "message", None) or e}')
-        ctx.exit_code = PARTIAL
-    out.done()
+    if notify_step:
+        out.step('Notify')
+        if project.runs('release.notify'):
+            if tg_ok:
+                # Both links on an internal release: testers open the first, and the
+                # second is where it lands once promoted.
+                sent = notify.send(ctx, notify.message(
+                    ctx, version, f'Released to {reached}' + (' (held, not sent for review)' if held else ''),
+                    [('Branch', repo.branch()), ('Commit', repo.head()),
+                     ('Internal test', project.get('play.internal_testing_url')
+                      if android and args.track == 'internal' else None),
+                     ('Play Store', _listing_url(ctx) if android else None),
+                     ('TestFlight', f'build {code}' if 'ios' in shipped else None)]))
+                result['notified'] = sent
+            elif tg_why:
+                skip_or_fail(ctx, 'Notify', tg_why)
+        try:
+            hooks.run(ctx, 'post_deploy', version_name=name, version_code=code)
+        except Exception as e:
+            out.warn(f'post_deploy hook failed: {getattr(e, "message", None) or e}')
+            ctx.exit_code = PARTIAL
+        out.done()
 
     # 9: the commits that made this release, on the remote.
     #
@@ -442,21 +560,22 @@ def deploy(ctx, args):
     # though - a bump commit that exists on one machine is a version on Play
     # that nothing else can reproduce - so not pushing is a partial result, not
     # a silence.
-    out.step('Push')
-    if not project.get('app.push_after_deploy', True):
-        out.done('off for this app')
-    elif (pushed := repo.push())[0]:
-        result['pushed'] = pushed[1]
-        out.done(f'{repo.branch()} -> {pushed[1]}')
-    else:
-        out.warn(f'not pushed: {pushed[1]}')
-        ctx.exit_code = PARTIAL
-        out.done()
+    if push:
+        out.step('Push')
+        if legacy and not project.get('app.push_after_deploy', True):
+            out.done('off for this app')
+        elif (pushed := repo.push())[0]:
+            result['pushed'] = pushed[1]
+            out.done(f'{repo.branch()} -> {pushed[1]}')
+        else:
+            out.warn(f'not pushed: {pushed[1]}')
+            ctx.exit_code = PARTIAL
+            out.done()
 
     if out.skipped and not ctx.exit_code:
         ctx.exit_code = PARTIAL
     out.finish(f'Released {version} to {reached}' + (f' ({play.HELD_NOTE})' if held else ''))
-    if not result.get('pushed'):
+    if push and not result.get('pushed'):
         out.line('Not pushed: git push', 'dim')
     return result
 
@@ -506,10 +625,13 @@ def status(ctx, args):
                Arg('rollout', 'Play production only: staged rollout percentage, e.g. 20'),
                Arg('build', 'iOS: the TestFlight build number to submit (default: the newest processed one)',
                    type=int),
-               platforms.ARG),
+               Arg('notes', "Play: whatsnew sets the release notes from the whatsnew files instead of "
+                            "copying the source release's", choices=('whatsnew',)),
+               IN_REVIEW, platforms.ARG),
          examples=('mkit promote', 'mkit promote closed', 'mkit promote prod --from closed --rollout 20',
                    'mkit promote --platform ios', 'mkit promote --platform ios --build 104',
-                   'mkit promote prod --hold-review'),
+                   'mkit promote prod --hold-review', 'mkit promote prod --notes whatsnew',
+                   'mkit promote prod --in-review cancel'),
          description='Play: points the destination track at what the source track holds, with its '
                      'release name and notes. iOS (prod only): makes or reuses the App Store version '
                      'for the build, attaches it, writes What\'s New from what its TestFlight testers '
@@ -517,14 +639,26 @@ def status(ctx, args):
                      'live when approved (after_approval, the default) or by hand (manual). '
                      '--hold-review (or [play] hold_review = true) commits the Play change without '
                      'sending it for review: it waits in Play Console > Publishing overview until you '
-                     'send it.')
+                     'send it. --notes whatsnew writes the release notes from [store] whatsnew_dir '
+                     '(the files deploy sends, style-checked like `mkit whatsnew check`) instead of '
+                     "copying the source release's, which a build uploaded by hand does not have. "
+                     'Play will not commit while changes are in review (a declaration, for example): '
+                     '--in-review cancel cancels them and sends everything again. To production, it first '
+                     'reads which countries the production track targets: with none, Play refuses the '
+                     'release, '
+                     + (_LOCAL.PROMOTE_TO_PRODUCTION if _LOCAL else
+                        'so mkit stops with exit 6: add them in Play Console > Production > Countries / '
+                        'regions. ')
+                     + '--dry-run only reports.')
 def promote(ctx, args):
     out, project = ctx.out, ctx.project
+    if project.has('use') and project.runs('release.notify'):
+        _check_notification(ctx)
     source = getattr(args, 'from')
     rollout = parse_percent(args.rollout)
     if rollout and args.to != 'prod':
         raise UsageError('--rollout only applies when promoting to prod')
-    targets = platforms.chosen(project, args.platform)
+    targets = platforms.chosen(project, args.platform, 'promote')
     android, ios = 'android' in targets, 'ios' in targets
     ios_note = None
     if ios and (args.to != 'prod' or source != 'internal'):
@@ -536,6 +670,17 @@ def promote(ctx, args):
         raise UsageError('--rollout is for Play; the App Store has no percentage rollout')
     if args.build is not None and not ios:
         raise UsageError('--build picks an iOS build, and this promote has no iOS part')
+    notes_override = None
+    if args.notes:
+        if not android:
+            raise UsageError('--notes sets Play release notes, and this promote has no Play part')
+        notes_override = play.release_notes(project)
+        if not notes_override:
+            raise UsageError('--notes whatsnew found no whatsnew files',
+                             hint='Put whatsnew-<locale> files in the folder [store] whatsnew_dir '
+                                  'points to, as `mkit deploy` reads them.', code='NO_WHATSNEW')
+        if project.allows('release.checks.note-style'):
+            play.check_note_style(notes_override)
     kind = kinds.for_project(project)
     src, dst = play.label(play.track_id(source)), play.label(play.track_id(args.to))
     client = build = plan = ios_skipped = None
@@ -567,28 +712,35 @@ def promote(ctx, args):
     safety.confirm(ctx, action, changes)
     subtitle = ' and '.join(([f'{src} to {dst}'] if android else [])
                             + (['TestFlight to App Store review'] if ios else []))
-    out.start(f'{project.name} promote', 1 + android + ios, subtitle + (' (dry run)' if ctx.dry_run else ''))
+    notify_step = project.runs('release.notify') or project.runs('release.hooks')
+    out.start(f'{project.name} promote', notify_step + android + ios, subtitle + (' (dry run)' if ctx.dry_run else ''))
     held = android and play.hold_review(ctx) and not ctx.dry_run
-    result = {'promoted': [], 'dry_run': ctx.dry_run, 'held': held}
+    result = {'promoted': [], 'dry_run': ctx.dry_run, 'held': held, 'managed_publishing': False}
     labels, codes = [], []
+    managed = False
     if android:
         out.step(f'Promote from {src}')
         if ios_note:
             out.detail(ios_note)
         if ios_skipped:
             out.skip('App Store review', ios_skipped)
+        prepared = {}
         try:
-            moved = play.promote(ctx, kind, source, args.to, rollout, ctx.dry_run)
+            moved = play.promote(ctx, kind, source, args.to, rollout, ctx.dry_run,
+                                 notes=notes_override, in_review=play.IN_REVIEW_MODES[args.in_review],
+                                 prepare=lambda: prepared.update(managed=_prepare_production(ctx, out, held)))
         except MkitError as e:
             if not ios or ctx.strict:
                 raise
             android, moved = False, None
             out.skip(f'Promote from {src}', _reason(e))
+        managed = prepared.get('managed', False)
         if moved is not None:
             codes += [c for m in moved for c in m['versionCodes']]
             version = version_label(kind, moved)
             labels.append(version)
             result['promoted'] = moved
+            result['managed_publishing'] = managed
         out.done(version if android else 'skipped')
     if ios:
         out.step('Submit for App Store review')
@@ -613,17 +765,27 @@ def promote(ctx, args):
             codes.append(str(build['build']))
             labels.append(ios_label)
         out.done(ios_label if ios else 'skipped')
-    out.step('Notify')
-    if not ctx.dry_run:
-        headline = ' and '.join(([f'Promoted to {dst} from {src}'
-                                  + (f', {rollout * 100:g}% rollout' if rollout else '')
-                                  + (' (held, not sent for review)' if held else '')] if android else [])
-                                + ([f'{ios_label} submitted for App Store review'] if ios else []))
-        notify.send(ctx, notify.message(ctx, labels[0], headline,
-                                        [('Play Store', _listing_url(ctx) if android and args.to == 'prod' else None)]))
-        hooks.run(ctx, 'post_promote', version_code=', '.join(codes))
-    out.done()
-    finished = ([f'{labels[0]} {"validated for" if ctx.dry_run else "held, not sent for review, on" if held else "live on"} {dst}'] if android else []) \
+    # What the Play change is now: in review (managed publishing on, or changes were in review and sent again),
+    # not live. Managed publishing holds an approved release until it is published by hand.
+    review = bool(android and not held and not ctx.dry_run and (managed or args.in_review == 'cancel'))
+    review_note = f' ({MANAGED_NOTE})' if managed else ''
+    result['sent_for_review'] = review
+    if notify_step:
+        out.step('Notify')
+        if not ctx.dry_run:
+            headline = ' and '.join(([f'Promoted to {dst} from {src}'
+                                      + (f', {rollout * 100:g}% rollout' if rollout else '')
+                                      + (' (held, not sent for review)' if held else '')
+                                      + (f', sent for review{review_note}' if review else '')] if android else [])
+                                    + ([f'{ios_label} submitted for App Store review'] if ios else []))
+            if project.runs('release.notify'):
+                notify.send(ctx, notify.message(ctx, labels[0], headline,
+                                                [('Play Store', _listing_url(ctx) if android and args.to == 'prod' else None)]))
+            hooks.run(ctx, 'post_promote', version_code=', '.join(codes))
+        out.done()
+    finished = ([f'{labels[0]} sent for review{review_note}' if review else
+                 f'{labels[0]} {"validated for" if ctx.dry_run else "held, not sent for review, on" if held else "live on"} {dst}']
+                if android else []) \
         + ([f'{ios_label} {"ready to submit" if ctx.dry_run else "in App Store review"}'] if ios else [])
     if out.skipped and not ctx.exit_code:
         ctx.exit_code = PARTIAL
@@ -634,8 +796,9 @@ def promote(ctx, args):
 @command('rollout', 'Change a staged production rollout: a percentage, halt, resume or complete',
          risk='publish', needs=('play',),
          args=(Arg('action', 'a percentage like 50, or halt | resume | complete', kind='positional'),
-               Arg('track', 'track with the staged release', default='prod')),
-         examples=('mkit rollout 50', 'mkit rollout halt', 'mkit rollout complete'))
+               Arg('track', 'track with the staged release', default='prod'), IN_REVIEW),
+         examples=('mkit rollout 50', 'mkit rollout halt', 'mkit rollout complete',
+                   'mkit rollout halt --in-review cancel'))
 def rollout(ctx, args):
     action = args.action.lower()
     fraction = None
@@ -645,7 +808,8 @@ def rollout(ctx, args):
     what = {'set': f'set rollout to {fraction * 100:g}%' if fraction else '', 'halt': 'halt the rollout',
             'resume': 'resume the rollout', 'complete': 'roll out to 100%'}[action]
     safety.confirm(ctx, f'{ctx.project.name}: {what} on {args.track}')
-    result = play.rollout(ctx, args.track, action, fraction, ctx.dry_run)
+    result = play.rollout(ctx, args.track, action, fraction, ctx.dry_run,
+                          in_review=play.IN_REVIEW_MODES[args.in_review])
     if not ctx.out.json:
         pct = f'{result["userFraction"] * 100:g}%' if result.get('userFraction') else '100%'
         ctx.out.line(f'{result["track"]}: versionCode {", ".join(result["versionCodes"])} '

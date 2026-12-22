@@ -86,6 +86,7 @@ class Output:
         self.fill, self.empty = ('█', '░') if unicode_ok else ('#', '-')
         self.warnings = []
         self.skipped = []
+        self.company = None   # {id, name, ...} of a bound project; reports carry it
         self._reset_run()
 
     # ------------------------------------------------------------ plumbing
@@ -333,6 +334,8 @@ class Output:
             return
         envelope = {'ok': True, 'command': command, 'exit': exit_code, 'result': data,
                     'warnings': self.warnings, 'skipped': self.skipped}
+        if self.company:
+            envelope['company'] = self.company
         print(redact(json.dumps(envelope, ensure_ascii=False, indent=2, default=str)))
 
     def failure(self, command, error, exit_code):
@@ -341,6 +344,8 @@ class Output:
             envelope = {'ok': False, 'command': command, 'exit': exit_code,
                         'error': error.as_dict(), 'warnings': self.warnings,
                         'skipped': self.skipped}
+            if self.company:
+                envelope['company'] = self.company
             print(redact(json.dumps(envelope, ensure_ascii=False, indent=2, default=str)))
             return
         self._clear_sticky()

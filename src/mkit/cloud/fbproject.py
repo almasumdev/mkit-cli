@@ -152,6 +152,11 @@ def parse_fingerprints(keytool_text):
     return found
 
 
+def cert_key(cert):
+    """(certType, hex) of a certificate in `sha_list`, for comparing with a fingerprint."""
+    return cert.get('certType'), re.sub(r'[^0-9a-f]', '', (cert.get('shaHash') or '').lower())
+
+
 def sha_list(ctx):
     s, app = android_app(ctx)
     r = _check(s.get(f'https://firebase.googleapis.com/v1beta1/{app["name"]}/sha', timeout=60), 'SHA list')

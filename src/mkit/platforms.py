@@ -29,9 +29,21 @@ def configured(project):
     return [name for name, feature in FEATURES.items() if project.has(feature)]
 
 
-def chosen(project, wanted=None):
+def chosen(project, wanted=None, action=None):
     """The platforms to work on, in order (android first)."""
     have = configured(project)
+    if action and project.has('use'):
+        from .catalog import TARGETS
+        targets = TARGETS[action]
+        if wanted:
+            for platform, key in targets.items():
+                if wanted in ('both', platform):
+                    project.selection.require(key)
+        have = [p for p in have if project.allows(targets[p])]
+        if not have:
+            needed = ' or '.join(f'[{FEATURES[p]}]' for p, k in targets.items() if project.allows(k))
+            raise UsageError(f'{action} needs a configured selected store. Add {needed or action}.',
+                             code='FEATURE_OFF')
     if not have:
         raise UsageError('neither [play] nor [appstore] is in mkit.toml',
                          hint='Add [play] for Google Play, [appstore] for the App Store. '

@@ -7,7 +7,7 @@ import pytest
 
 from mkit import cli, config, kinds, secrets
 from mkit.cloud import auth, play
-from mkit.errors import NotFound
+from mkit.errors import Conflict, MkitError, NotFound
 from mkit.output import Output
 
 from fakeplay import FakePlay
@@ -163,7 +163,6 @@ def test_promote_with_rollout_and_dry_run(tmp_path, monkeypatch):
                                                   'userFraction': 0.2}
 
 
-
 def test_a_staged_promote_keeps_the_release_everyone_else_gets(tmp_path, monkeypatch):
     # Alone on the track, Play gives a staged release to everyone (2026-11-03,
     # BLE Monitor 2.2.0 went to 100% when 20% was asked for).
@@ -183,7 +182,8 @@ def test_edit_play_will_not_send_for_review_is_saved_for_console(tmp_path, monke
                     manual_review=True)
     ctx, p = _ctx(tmp_path, fake, monkeypatch)
     play.promote(ctx, kinds.for_project(p), 'internal', 'prod')
-    assert fake.commit_kwargs == {'changesNotSentForReview': True}
+    assert fake.commit_kwargs == {'changesInReviewBehavior': 'ERROR_IF_IN_REVIEW',
+                                  'changesNotSentForReview': True}
     assert fake.tracks_state['production'][0]['versionCodes'] == ['7']
     assert any('Send changes for review' in w for w in ctx.out.warnings)
 
@@ -202,7 +202,8 @@ def test_hold_review_commits_without_sending_for_review(tmp_path, monkeypatch):
     ctx, p = _ctx(tmp_path, fake, monkeypatch)
     ctx.hold_review = True
     play.promote(ctx, kinds.for_project(p), 'internal', 'prod')
-    assert fake.commit_kwargs == {'changesNotSentForReview': True}
+    assert fake.commit_kwargs == {'changesInReviewBehavior': 'ERROR_IF_IN_REVIEW',
+                                  'changesNotSentForReview': True}
     assert fake.tracks_state['production'][0]['versionCodes'] == ['7']
     assert any(w.startswith('held: not sent for review') for w in ctx.out.warnings)
 
@@ -222,14 +223,15 @@ def test_hold_review_can_come_from_mkit_toml(tmp_path, monkeypatch):
     ctx, p = _ctx(tmp_path, fake, monkeypatch)
     ctx.project.data['play'] = {'hold_review': True}
     play.promote(ctx, kinds.for_project(p), 'internal', 'prod')
-    assert fake.commit_kwargs == {'changesNotSentForReview': True}
+    assert fake.commit_kwargs == {'changesInReviewBehavior': 'ERROR_IF_IN_REVIEW',
+                                  'changesNotSentForReview': True}
 
 
 def test_without_hold_review_the_commit_is_plain(tmp_path, monkeypatch):
     fake = FakePlay({'internal': [{'versionCodes': ['7'], 'status': 'completed'}], 'production': []})
     ctx, p = _ctx(tmp_path, fake, monkeypatch)
     play.promote(ctx, kinds.for_project(p), 'internal', 'prod')
-    assert fake.commit_kwargs == {}
+    assert fake.commit_kwargs == {'changesInReviewBehavior': 'ERROR_IF_IN_REVIEW'}
     assert not any('held' in w for w in ctx.out.warnings)
 
 
@@ -294,7 +296,7 @@ def _deploy_project(tmp_path, isolated):
 
 
 @pytest.fixture
-def deploy_env(tmp_path, isolated, monkeypatch):
+def deploy_env(tmp_path, isolated, monkeypatch, play_signer):
     root = _deploy_project(tmp_path, isolated)
     monkeypatch.setenv('GIT_AUTHOR_NAME', 't')
     monkeypatch.setenv('GIT_AUTHOR_EMAIL', 't@t')
@@ -411,6 +413,291 @@ def test_deploy_needs_confirmation_off_terminal(capsys, deploy_env):
     assert _log(deploy_env)[0] == 'init'
 
 
+# ------------------------------------------------------------------ deploy and the UI kit
+
+KIT_FOLDER = 'app/src/main/java/mkit/ui'
+
+
+@pytest.fixture
+def kit_env(deploy_env, tmp_path, monkeypatch):
+    """The deploy project with a [ui] table and a synced two-file kit, all committed."""
+    from mkit import uikit
+    data = tmp_path / 'kitdata'
+    folder = data / 'compose'
+    folder.mkdir(parents=True)
+    (folder / 'kit.toml').write_text('version = "1.0.0"\n', encoding='utf-8')
+    (folder / 'A.kt').write_text('package mkit.ui\n\nclass A\n', encoding='utf-8')
+    (folder / 'B.kt').write_text('package mkit.ui\n\nclass B\n', encoding='utf-8')
+    monkeypatch.setattr(uikit, 'DATA', data)
+    toml = deploy_env / 'mkit.toml'
+    toml.write_text(toml.read_text() + '[ui]\nkit = "compose"\n')
+    assert cli.main(['--project', str(deploy_env), 'ui', 'sync']) == 0
+    _git(deploy_env, '-c', 'user.email=t@t', '-c', 'user.name=t', 'add', '-A')
+    _git(deploy_env, '-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-q', '-m', 'kit')
+    return deploy_env
+
+
+def _spy_deploy(monkeypatch):
+    calls = []
+    monkeypatch.setattr(kinds.Flutter, 'bundle', lambda self, env: calls.append('build') or [])
+    monkeypatch.setattr(play, 'upload_release', lambda ctx, kind, track, **kw: calls.append('upload') or
+                        [{'module': 'phone', 'track': 'internal', 'versionCode': '2', 'status': 'completed'}])
+    return calls
+
+
+def _deploy_json(capsys, root, *extra):
+    capsys.readouterr()
+    code = cli.main(['--project', str(root), 'deploy', '--yes', '--confirm', 'com.app', *extra])
+    return code, json.loads(capsys.readouterr().out)
+
+
+def test_deploy_with_a_clean_kit_goes_ahead(capsys, kit_env, monkeypatch):
+    calls = _spy_deploy(monkeypatch)
+    code, data = _deploy_json(capsys, kit_env)
+    assert data['ok'] and data['result']['versionCode'] == 2
+    assert calls == ['build', 'upload']
+
+
+def test_deploy_stops_on_an_edited_kit_file_before_any_build_or_upload(capsys, kit_env, monkeypatch):
+    calls = _spy_deploy(monkeypatch)
+    kit_file = kit_env / KIT_FOLDER / 'A.kt'
+    kit_file.write_text(kit_file.read_text() + '// hand edit\n')
+    _git(kit_env, '-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-q', '-am', 'hand edit')
+    code, data = _deploy_json(capsys, kit_env)
+    assert code == 1 and not data['ok']
+    assert data['error']['code'] == 'KIT_EDITED'
+    assert 'mkit ui sync' in data['error']['hint']
+    assert 'A.kt' in data['error']['message']
+    assert calls == []
+    assert _log(kit_env)[0] == 'hand edit'  # no bump commit
+    assert b'version: 1.0.0+1\r\n' in (kit_env / 'pubspec.yaml').read_bytes()
+
+
+@pytest.mark.parametrize('damage', ['missing', 'extra', 'no_lock'])
+def test_deploy_stops_on_a_missing_extra_or_unsynced_kit(capsys, kit_env, monkeypatch, damage):
+    calls = _spy_deploy(monkeypatch)
+    folder = kit_env / KIT_FOLDER
+    if damage == 'missing':
+        (folder / 'B.kt').unlink()
+    elif damage == 'extra':
+        (folder / 'Stray.kt').write_text('package mkit.ui\n')
+    else:
+        (kit_env / 'mkit-ui.lock').unlink()
+    code, data = _deploy_json(capsys, kit_env)
+    assert code == 1 and data['error']['code'] == 'KIT_EDITED'
+    assert calls == []
+
+
+def test_deploy_dry_run_also_stops_on_an_edited_kit(capsys, kit_env, monkeypatch):
+    calls = _spy_deploy(monkeypatch)
+    (kit_env / KIT_FOLDER / 'B.kt').write_text('class B2\n')
+    capsys.readouterr()
+    code = cli.main(['--project', str(kit_env), 'deploy', '--dry-run'])
+    data = json.loads(capsys.readouterr().out)
+    assert code == 1 and data['error']['code'] == 'KIT_EDITED'
+    assert calls == []
+
+
+def test_deploy_without_a_ui_table_does_not_look_at_the_kit(capsys, deploy_env, monkeypatch):
+    calls = _spy_deploy(monkeypatch)
+    folder = deploy_env / KIT_FOLDER
+    folder.mkdir(parents=True)
+    (folder / 'Stray.kt').write_text('package mkit.ui\n')  # would be KIT_EXTRA with a [ui] table
+    code, data = _deploy_json(capsys, deploy_env)
+    assert data['ok'] and calls == ['build', 'upload']
+
+
+# ------------------------------------------------------------------ in review, notes, hold refusal
+
+def _internal(notes=None):
+    release = {'versionCodes': ['43'], 'status': 'completed', 'name': '1.4.1'}
+    if notes:
+        release['releaseNotes'] = notes
+    return {'internal': [release], 'production': []}
+
+
+def test_commits_ask_not_to_cancel_changes_in_review_by_default(tmp_path, monkeypatch):
+    guard = {'changesInReviewBehavior': 'ERROR_IF_IN_REVIEW'}
+    fake = FakePlay(_internal())
+    ctx, p = _ctx(tmp_path, fake, monkeypatch)
+    play.promote(ctx, kinds.for_project(p), 'internal', 'prod')
+    assert fake.commit_kwargs == guard
+    fake2 = FakePlay({'production': [{'versionCodes': ['7'], 'status': 'inProgress', 'userFraction': 0.1}]})
+    (tmp_path / 'b').mkdir()
+    ctx2, _ = _ctx(tmp_path / 'b', fake2, monkeypatch)
+    play.rollout(ctx2, 'prod', 'halt')
+    assert fake2.commit_kwargs == guard
+    files = {'version.properties': 'versionName=1.0.0\nversionCode=1\n',
+             'app/build/outputs/bundle/release/app-release.aab': 'x'}
+    fake3 = FakePlay({'internal': []})
+    (tmp_path / 'c').mkdir()
+    ctx3, p3 = _ctx(tmp_path / 'c', fake3, monkeypatch, kind='android', files=files)
+    play.upload_release(ctx3, kinds.for_project(p3), 'internal', notes=[])
+    assert fake3.commit_kwargs == guard
+
+
+def test_promote_stops_when_changes_are_in_review(tmp_path, monkeypatch):
+    fake = FakePlay(_internal(), in_review=True)
+    ctx, p = _ctx(tmp_path, fake, monkeypatch)
+    with pytest.raises(Conflict) as e:
+        play.promote(ctx, kinds.for_project(p), 'internal', 'prod')
+    assert e.value.code == 'CHANGES_IN_REVIEW'
+    assert e.value.message == ('Play has changes in review (for example a declaration); wait for '
+                               'review to finish, or pass --in-review cancel to cancel them and resubmit')
+    assert 'changes in review' in e.value.hint
+    assert fake.committed == [] and fake.cancelled_reviews == 0 and fake.deleted == 1
+
+
+def test_in_review_cancel_must_be_asked_for_by_name(tmp_path, monkeypatch):
+    fake = FakePlay(_internal(), in_review=True)
+    ctx, p = _ctx(tmp_path, fake, monkeypatch)
+    play.promote(ctx, kinds.for_project(p), 'internal', 'prod', in_review='resubmit')
+    assert fake.commit_kwargs == {} and fake.cancelled_reviews == 1
+    assert fake.tracks_state['production'][0]['versionCodes'] == ['43']
+
+
+def test_rollout_stops_when_changes_are_in_review(tmp_path, monkeypatch):
+    fake = FakePlay({'production': [{'versionCodes': ['7'], 'status': 'inProgress', 'userFraction': 0.1}]},
+                    in_review=True)
+    ctx, _ = _ctx(tmp_path, fake, monkeypatch)
+    with pytest.raises(Conflict) as e:
+        play.rollout(ctx, 'prod', 'halt')
+    assert e.value.code == 'CHANGES_IN_REVIEW' and '--in-review cancel' in e.value.message
+    play.rollout(ctx, 'prod', 'halt', in_review='resubmit')
+    assert fake.cancelled_reviews == 1
+
+
+def test_listing_refusal_names_its_own_option(tmp_path, monkeypatch):
+    fake = FakePlay(in_review=True)
+    ctx, _ = _ctx(tmp_path, fake, monkeypatch)
+    with pytest.raises(Conflict) as e:
+        with play.Edit(ctx) as edit:
+            edit.finish(False, in_review='error', cancel_flag='--resubmit')
+    assert 'or pass --resubmit to cancel them' in e.value.message
+    with pytest.raises(Conflict) as e:
+        with play.Edit(ctx) as edit:
+            edit.finish(False, in_review='error')
+    assert e.value.message.endswith('wait for review to finish')
+
+
+def test_in_review_option_on_deploy_promote_and_rollout():
+    parser = cli.build_parser()
+    for argv in (['deploy'], ['promote'], ['rollout', 'halt']):
+        assert parser.parse_args(argv).in_review == 'error'
+        assert parser.parse_args(argv + ['--in-review', 'cancel']).in_review == 'cancel'
+    with pytest.raises(SystemExit):
+        parser.parse_args(['promote', '--in-review', 'resubmit'])
+
+
+def _promote_env(tmp_path, isolated, monkeypatch, fake, whatsnew=None):
+    root = _deploy_project(tmp_path, isolated)
+    monkeypatch.setattr(auth, 'play', lambda ctx, timeout=None: fake)
+    if whatsnew is not None:
+        toml = root / 'mkit.toml'
+        toml.write_text(toml.read_text() + '[store]\nwhatsnew_dir = "store/whatsnew"\n')
+        for name, text in whatsnew.items():
+            (root / 'store' / 'whatsnew' / name).parent.mkdir(parents=True, exist_ok=True)
+            (root / 'store' / 'whatsnew' / name).write_text(text, encoding='utf-8')
+    return root
+
+
+def _promote(capsys, root, *extra):
+    code = cli.main(['--project', str(root), 'promote', 'prod', '--yes', '--confirm', 'com.app', *extra])
+    return code, json.loads(capsys.readouterr().out)
+
+
+def test_promote_notes_whatsnew_replaces_the_source_notes(tmp_path, isolated, monkeypatch, capsys):
+    source = [{'language': 'en-US', 'text': 'Old words'}]
+    fake = FakePlay(_internal(source))
+    root = _promote_env(tmp_path, isolated, monkeypatch, fake,
+                        {'whatsnew-en-US': 'A new look.\nSmall fixes.', 'whatsnew-de-DE': 'Kleine Fehler.'})
+    code, data = _promote(capsys, root, '--notes', 'whatsnew')
+    assert data['ok'], data
+    prod = fake.tracks_state['production'][0]
+    assert prod['releaseNotes'] == [{'language': 'de-DE', 'text': 'Kleine Fehler.'},
+                                    {'language': 'en-US', 'text': 'A new look.\nSmall fixes.'}]
+    assert prod['name'] == '1.4.1' and prod['versionCodes'] == ['43']
+    assert data['result']['promoted'][0]['notes'] == 2
+
+
+def test_promote_without_notes_flag_still_copies_the_source_notes(tmp_path, isolated, monkeypatch, capsys):
+    source = [{'language': 'en-US', 'text': 'Old words'}]
+    fake = FakePlay(_internal(source))
+    root = _promote_env(tmp_path, isolated, monkeypatch, fake, {'whatsnew-en-US': 'Other words'})
+    code, data = _promote(capsys, root)
+    assert data['ok'], data
+    assert fake.tracks_state['production'][0]['releaseNotes'] == source
+    assert not any('no release notes' in w for w in data['warnings'])
+
+
+def test_promote_warns_when_the_source_has_no_notes(tmp_path, isolated, monkeypatch, capsys):
+    fake = FakePlay(_internal())
+    root = _promote_env(tmp_path, isolated, monkeypatch, fake)
+    code, data = _promote(capsys, root)
+    assert data['ok'], data
+    assert 'releaseNotes' not in fake.tracks_state['production'][0]
+    assert any('the promoted release has no release notes; pass --notes whatsnew' in w
+               for w in data['warnings'])
+
+
+def test_promote_notes_whatsnew_checks_the_house_style(tmp_path, isolated, monkeypatch, capsys):
+    fake = FakePlay(_internal())
+    root = _promote_env(tmp_path, isolated, monkeypatch, fake,
+                        {'whatsnew-en-US': '- A new look \u2014 finally'})
+    code, data = _promote(capsys, root, '--notes', 'whatsnew')
+    assert code != 0 and data['error']['code'] == 'WHATSNEW_STYLE'
+    assert fake.committed == [] and fake.staged is None
+
+
+def test_promote_notes_whatsnew_needs_files(tmp_path, isolated, monkeypatch, capsys):
+    fake = FakePlay(_internal())
+    root = _promote_env(tmp_path, isolated, monkeypatch, fake, {})
+    code, data = _promote(capsys, root, '--notes', 'whatsnew')
+    assert code == 2 and data['error']['code'] == 'NO_WHATSNEW'
+    assert fake.committed == []
+
+
+def test_promote_cli_stops_on_changes_in_review_and_cancels_when_told(tmp_path, isolated, monkeypatch, capsys):
+    fake = FakePlay(_internal(), in_review=True)
+    root = _promote_env(tmp_path, isolated, monkeypatch, fake)
+    code, data = _promote(capsys, root)
+    assert code == 5 and data['error']['code'] == 'CHANGES_IN_REVIEW'
+    assert fake.committed == []
+    code, data = _promote(capsys, root, '--in-review', 'cancel')
+    assert data['ok'], data
+    assert fake.cancelled_reviews == 1
+
+
+def test_hold_review_refused_by_play_is_never_retried_without_it(tmp_path, monkeypatch):
+    fake = FakePlay(_internal(), refuse_hold=True)
+    ctx, p = _ctx(tmp_path, fake, monkeypatch)
+    ctx.hold_review = True
+    with pytest.raises(MkitError) as e:
+        play.promote(ctx, kinds.for_project(p), 'internal', 'prod')
+    assert e.value.code == 'HOLD_REVIEW_REFUSED'
+    assert e.value.message == ("Play won't hold changes for this app right now; they would be sent "
+                               'for review straight away. Run without --hold-review when you are '
+                               'ready to send, or make the changes in Play Console.')
+    assert fake.commit_calls == 1 and fake.committed == [] and fake.tracks_state['production'] == []
+    assert not any(w.startswith('held') for w in ctx.out.warnings)
+
+
+def test_hold_review_refusal_from_the_cli(tmp_path, isolated, monkeypatch, capsys):
+    fake = FakePlay(_internal(), refuse_hold=True)
+    root = _promote_env(tmp_path, isolated, monkeypatch, fake)
+    code, data = _promote(capsys, root, '--hold-review')
+    assert code == 1 and data['error']['code'] == 'HOLD_REVIEW_REFUSED'
+    assert fake.commit_calls == 1 and fake.committed == []
+
+
+def test_hold_review_refusal_is_only_for_the_hold_mark(tmp_path, monkeypatch):
+    # Without --hold-review the same commit goes through.
+    fake = FakePlay(_internal(), refuse_hold=True)
+    ctx, p = _ctx(tmp_path, fake, monkeypatch)
+    play.promote(ctx, kinds.for_project(p), 'internal', 'prod')
+    assert fake.tracks_state['production'][0]['versionCodes'] == ['43']
+
+
 # ------------------------------------------------------------------ release note style
 
 def test_note_problems_flag_what_play_shows_badly():
@@ -470,3 +757,247 @@ def test_deploy_takes_notes_written_since_the_last_release(capsys, deploy_env, m
     (deploy_env / 'wn' / 'whatsnew-en-US').write_text('Pick a theme on the You page.\n')
     cli.main(['--project', str(deploy_env), 'deploy', '--yes', '--confirm', 'com.app'])
     assert json.loads(capsys.readouterr().out)['ok']
+
+
+def test_selected_deploy_omits_disabled_steps(capsys, deploy_env, monkeypatch):
+    from mkit import git
+    root = deploy_env
+    _released_with_notes(root)
+    path = root / 'mkit.toml'
+    path.write_text('requires=">=0.9.0"\n' + path.read_text() +
+                    '[firebase]\nrules=true\nupdate_doc="config/app"\n'
+                    '[hooks]\npre_deploy="unused"\n[use]\ninclude=["release.deploy.play"]\n')
+    _upload_ok(monkeypatch)
+    def forbidden(*args, **kwargs):
+        pytest.fail('disabled step')
+    monkeypatch.setattr(play, 'check_note_style', forbidden)
+    monkeypatch.setattr(git.Repo, 'push', forbidden)
+    monkeypatch.setattr(git.Repo, 'snapshot', forbidden)
+    from mkit.commands import release
+    monkeypatch.setattr(release, 'feature_ready', forbidden)
+    args = ['--project', str(root), 'deploy', '--yes', '--confirm', 'com.app', '--strict']
+    assert cli.main(args) == 2
+    assert json.loads(capsys.readouterr().out)['error']['code'] == 'DIRTY_TREE'
+    _git(root, 'add', 'mkit.toml')
+    _git(root, 'commit', '-q', '-m', 'select play')
+    assert cli.main(args) == 0
+    output = capsys.readouterr()
+    assert not json.loads(output.out)['skipped']
+    assert 'Firestore' not in output.err and 'Snapshot' not in output.err and 'Push' not in output.err
+
+
+@pytest.mark.parametrize('rule,expected', [('notes-changed', 'WHATSNEW_UNCHANGED'), ('note-style', 'BAD_STYLE')])
+def test_independent_release_checks(capsys, deploy_env, monkeypatch, rule, expected):
+    from mkit.errors import UsageError
+    root = deploy_env
+    _released_with_notes(root)
+    path = root / 'mkit.toml'
+    path.write_text('requires=">=0.9.0"\n' + path.read_text() +
+                    '[use]\ninclude=["release.deploy.play","release.git.snapshot","release.checks.' + rule + '"]')
+    def bad_style(notes):
+        raise UsageError('style', code='BAD_STYLE')
+    _upload_ok(monkeypatch)
+    monkeypatch.setattr(play, 'check_note_style', bad_style)
+    assert cli.main(['--project', str(root), 'deploy']) == 2
+    assert json.loads(capsys.readouterr().out)['error']['code'] == expected
+
+def _selected_failure(root, capsys, monkeypatch, feature, extra='', strict=True):
+    path = root / 'mkit.toml'
+    path.write_text('requires=">=0.9.0"\n' + path.read_text() + extra +
+                    '\n[use]\ninclude=["release.deploy.play","release.git.snapshot","' + feature + '"]')
+    from mkit.git import Repo
+    before = _log(root)
+    calls = _spy_deploy(monkeypatch)
+    monkeypatch.setattr(Repo, 'snapshot', lambda *_: pytest.fail('premature snapshot'))
+    monkeypatch.setattr(kinds.Flutter, 'bump', lambda *_: pytest.fail('premature bump'))
+    code, data = _deploy_json(capsys, root, *(['--strict'] if strict else []))
+    assert _log(root) == before and not calls
+    assert b'1.0.0+1' in (root / 'pubspec.yaml').read_bytes()
+    assert code in (1, 2, 3)
+    return data['error']
+
+
+def test_strict_rules_preflight(deploy_env, capsys, monkeypatch):
+    from mkit import toolchain
+    from mkit.errors import MkitError
+    from mkit.cloud import auth
+
+    def tool(name):
+        if name == 'firebase':
+            raise MkitError('no CLI')
+        return name
+
+    monkeypatch.setattr(toolchain, 'tool', tool)
+    monkeypatch.setattr(cli.Secrets, 'has', lambda self, key: key == auth.FIREBASE)
+    error = _selected_failure(deploy_env, capsys, monkeypatch, 'firebase.rules.deploy', '[firebase]\nrules=true')
+    assert 'CLI' in error['message']
+
+
+@pytest.mark.parametrize('strict', [True, False])
+def test_notify_preflight(deploy_env, capsys, monkeypatch, strict):
+    error = _selected_failure(deploy_env, capsys, monkeypatch, 'release.notify', strict=strict)
+    assert 'TELEGRAM' in str(error)
+
+
+@pytest.mark.parametrize('op', ['rules', 'update-doc'])
+@pytest.mark.parametrize('extra', ['', '[firebase]'])
+def test_selected_firebase_preflight(deploy_env, capsys, monkeypatch, op, extra):
+    error = _selected_failure(deploy_env, capsys, monkeypatch, f'firebase.{op}.deploy', extra)
+    assert 'firebase' in error['message']
+
+
+def test_missing_lock_preflight(kit_env, capsys, monkeypatch):
+    (kit_env / 'mkit-ui.lock').unlink()
+    (kit_env / 'app/src/main/java/mkit/ui/A.kt').write_text('edited')
+    error = _selected_failure(kit_env, capsys, monkeypatch, 'release.checks')
+    assert error['code'] == 'KIT_EDITED'
+
+
+def test_malformed_telegram_preflight(deploy_env, capsys, monkeypatch):
+    original = cli.Secrets.json
+    monkeypatch.setattr(cli.Secrets, 'json', lambda self, key: {} if key == 'TELEGRAM' else original(self, key))
+    assert _selected_failure(deploy_env, capsys, monkeypatch, 'release.notify')['code'] == 'BAD_TELEGRAM'
+
+
+def test_missing_firebase_inputs_preflight(deploy_env, capsys, monkeypatch):
+    monkeypatch.setattr(cli.Secrets, 'has', lambda *_: True)
+    error = _selected_failure(deploy_env, capsys, monkeypatch, 'firebase.rules.deploy', '[firebase]\nrules=true')
+    assert error['code'] == 'NO_RULES'
+
+
+@pytest.mark.parametrize('secret', [auth.PLAY, auth.FIREBASE])
+def test_unusable_account_stops_before_snapshot(deploy_env, capsys, monkeypatch, secret, test_account):
+    bad = {} if secret == auth.PLAY else {'project_id': 'demo'}
+    monkeypatch.setattr(cli.Secrets, 'json', lambda self, key: bad if key == secret else test_account)
+    monkeypatch.setattr(cli.Secrets, 'has', lambda *_: True)
+    error = _selected_failure(deploy_env, capsys, monkeypatch, 'firebase.update-doc.deploy',
+                              '[firebase]\nupdate_doc="config/app"\nproject="demo"', strict=False)
+    assert error['code'] == 'BAD_CREDENTIAL' and secret in str(error)
+
+
+def test_legacy_strict_checks_before_snapshot(deploy_env, capsys, monkeypatch):
+    from mkit.git import Repo
+    monkeypatch.setattr(Repo, 'snapshot', lambda *_: pytest.fail('premature snapshot'))
+    calls = _spy_deploy(monkeypatch)
+    code, data = _deploy_json(capsys, deploy_env, '--strict')
+    assert code and 'TELEGRAM' in str(data['error']) and not calls
+
+
+def test_pre_deploy_hook_cannot_change_kit(kit_env, capsys, monkeypatch):
+    from mkit import hooks
+    def change(ctx, step, **kw):
+        if step == 'pre_deploy':
+            (kit_env / KIT_FOLDER / 'A.kt').write_text('changed')
+    monkeypatch.setattr(hooks, 'run', change)
+    assert _selected_failure(kit_env, capsys, monkeypatch, 'release.hooks', '[hooks]')['code'] == 'KIT_EDITED'
+
+
+def test_explicit_rules_preflight_checks_configured_file(deploy_env, capsys, monkeypatch, test_account):
+    monkeypatch.setattr(cli.Secrets, 'has', lambda *_: True)
+    monkeypatch.setattr(cli.Secrets, 'json', lambda *_: test_account)
+    (deploy_env / 'firebase.json').write_text('{"firestore":{"rules":"config/missing.rules"}}')
+    (deploy_env / 'firestore.rules').write_text('unused')
+    error = _selected_failure(deploy_env, capsys, monkeypatch, 'firebase.rules.deploy',
+                              '[firebase]\nrules=true\ndeploy=["firestore:rules"]')
+    assert 'config/missing.rules' in error['message']
+
+
+def test_a_preset_selected_step_without_its_table_does_not_stop_deploy(capsys, deploy_env, monkeypatch):
+    root = deploy_env
+    (root / 'mkit.toml').write_text(
+        'requires=">=0.9.0"\n[app]\nname = "App"\nkind = "flutter"\npackage = "com.app"\n[play]\n'
+        '[use]\npreset="full-v1"\nexclude=["release.git","release.checks"]\n')
+    _git(root, 'add', 'mkit.toml')
+    _git(root, 'commit', '-q', '-m', 'select everything')
+    from mkit.commands import release
+    monkeypatch.setattr(release, 'feature_ready', lambda *a, **k: pytest.fail('step without a table'))
+    monkeypatch.setattr(release, '_check_notification', lambda ctx: pytest.fail('notify without a table'))
+    calls = _spy_deploy(monkeypatch)
+    code, data = _deploy_json(capsys, root)
+    assert data['ok'] and code == 0 and calls == ['build', 'upload']
+    assert not data['skipped']
+
+
+def test_a_misspelled_firebase_setting_stops_deploy_before_anything_happens(capsys, deploy_env, monkeypatch):
+    root = deploy_env
+    (root / 'mkit.toml').write_text(
+        'requires=">=0.9.0"\n[app]\nname = "App"\nkind = "flutter"\npackage = "com.app"\n[play]\n'
+        '[firebase]\nrule = true\n[use]\npreset="full-v1"\nexclude=["release.git","release.checks"]\n')
+    _git(root, 'add', 'mkit.toml')
+    _git(root, 'commit', '-q', '-m', 'select everything')
+    before = _log(root)
+    calls = _spy_deploy(monkeypatch)
+    code, data = _deploy_json(capsys, root)
+    assert not data['ok'] and code == 2 and 'firebase.rules' in data['error']['message']
+    assert not calls and _log(root) == before
+
+
+# ------------------------------------------------------------------ production countries
+
+NO_COUNTRIES = {'countries': [], 'restOfWorld': False}
+
+
+def _promote_events(capsys, root, *extra):
+    code = cli.main(['--project', str(root), 'promote', 'prod', '--yes', '--confirm', 'com.app', *extra])
+    captured = capsys.readouterr()
+    finish = next((json.loads(line) for line in captured.err.splitlines() if '"finish"' in line), {})
+    return code, json.loads(captured.out), finish.get('message')
+
+
+def test_promote_stops_with_exit_6_when_production_has_no_countries(tmp_path, isolated, monkeypatch, capsys):
+    fake = FakePlay(_internal(), countries=NO_COUNTRIES)
+    root = _promote_env(tmp_path, isolated, monkeypatch, fake)
+    code, data, _ = _promote_events(capsys, root)
+    assert code == 6 and data['error']['code'] == 'PRODUCTION_NO_COUNTRIES', data
+    assert 'Countries / regions' in data['error']['hint'] and 'permission' in data['error']['hint']
+    assert fake.committed == [] and fake.commit_calls == 0
+
+
+def test_promote_goes_live_when_production_has_countries(tmp_path, isolated, monkeypatch, capsys):
+    fake = FakePlay(_internal())                     # some countries
+    root = _promote_env(tmp_path, isolated, monkeypatch, fake)
+    code, data, message = _promote_events(capsys, root)
+    assert code == 0 and fake.countries_reads == 1 and data['result']['sent_for_review'] is False, data
+    assert message == '1.4.1 (43) live on production'
+
+
+def test_a_closed_track_promote_does_not_read_the_production_countries(tmp_path, isolated, monkeypatch, capsys):
+    fake = FakePlay({**_internal(), 'alpha': []}, countries=NO_COUNTRIES)
+    root = _promote_env(tmp_path, isolated, monkeypatch, fake)
+    assert cli.main(['--project', str(root), 'promote', 'closed', '--yes', '--confirm', 'com.app']) == 0
+    assert fake.countries_reads == 0
+
+
+def test_a_no_countries_403_at_commit_is_exit_6(tmp_path, isolated, monkeypatch, capsys):
+    """The answer Play gives when the check above could not read the countries."""
+    fake = FakePlay(_internal(), no_countries_commit=True)
+    root = _promote_env(tmp_path, isolated, monkeypatch, fake)
+    code, data, _ = _promote_events(capsys, root)
+    assert code == 6 and data['error']['code'] == 'PRODUCTION_NO_COUNTRIES', data
+    assert 'Release in track targeting no countries' in data['error']['message']
+    assert data['error']['code'] != 'PERMISSION_DENIED' and fake.committed == []
+
+
+def test_a_dry_run_promote_warns_about_missing_countries(tmp_path, isolated, monkeypatch, capsys):
+    fake = FakePlay(_internal(), countries=NO_COUNTRIES)
+    root = _promote_env(tmp_path, isolated, monkeypatch, fake)
+    code, data, message = _promote_events(capsys, root, '--dry-run')
+    assert code == 0 and fake.committed == [], data
+    assert any('targets no countries' in w for w in data['warnings'])
+    assert message.endswith('validated for production')
+
+
+def test_other_403s_stay_permission_errors(tmp_path, isolated, monkeypatch, capsys):
+    from fakeplay import http_error
+    fake = FakePlay(_internal())
+    root = _promote_env(tmp_path, isolated, monkeypatch, fake)
+    monkeypatch.setattr(fake, 'validate', lambda packageName, editId: (_ for _ in ()).throw(http_error(403, 'The caller does not have permission')))
+    code, data, _ = _promote_events(capsys, root)
+    assert code == 3 and data['error']['code'] == 'PERMISSION_DENIED'
+
+
+def test_a_promote_after_changes_in_review_were_cancelled_says_sent_for_review(tmp_path, isolated, monkeypatch, capsys):
+    fake = FakePlay(_internal(), in_review=True)
+    root = _promote_env(tmp_path, isolated, monkeypatch, fake)
+    code, data, message = _promote_events(capsys, root, '--in-review', 'cancel')
+    assert code == 0 and message == '1.4.1 (43) sent for review'

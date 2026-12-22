@@ -1,5 +1,6 @@
 import base64
 import json
+from pathlib import Path
 
 import pytest
 
@@ -43,6 +44,157 @@ def test_requires_newer_engine_refuses(project):
     with pytest.raises(Exception) as e:
         config.load(project=project)
     assert e.value.code == 'ENGINE_TOO_OLD'
+
+
+def _launcher(sdk, usable=True):
+    """The folder's flutter launcher for this platform: flutter.bat on Windows,
+    an executable flutter elsewhere. usable=False leaves the wrong one."""
+    (sdk / 'bin').mkdir(parents=True)
+    if config.os.name == 'nt':
+        name, mode = ('flutter.bat' if usable else 'flutter'), None
+    else:
+        name, mode = 'flutter', (0o755 if usable else 0o644)
+    path = sdk / 'bin' / name
+    path.write_text('#!/bin/sh\n', encoding='utf-8')
+    if mode is not None:
+        path.chmod(mode)
+
+
+def test_flutter_sdk_pin_without_this_platforms_launcher_refuses(tmp_path):
+    sdk = tmp_path / 'flutter-x'
+    _launcher(sdk, usable=False)      # bin/flutter on Windows, a non-executable one elsewhere
+    root = tmp_path / 'app'
+    root.mkdir()
+    (root / 'mkit.toml').write_text(
+        f'[app]\nkind = "flutter"\nflutter_sdk = "{sdk.as_posix()}"\n', encoding='utf-8')
+    with pytest.raises(Exception) as e:
+        config.load(project=root)
+    assert e.value.code == 'BAD_CONFIG'
+
+
+def test_flutter_sdk_pin_goes_first_on_path(tmp_path, monkeypatch):
+    sdk = tmp_path / 'flutter-x'
+    _launcher(sdk)
+    root = tmp_path / 'app'
+    root.mkdir()
+    (root / 'mkit.toml').write_text(
+        f'[app]\nname = "Demo"\nkind = "flutter"\npackage = "com.example.demo"\n'
+        f'flutter_sdk = "{sdk.as_posix()}"\n', encoding='utf-8')
+    monkeypatch.setenv('PATH', '/usr/bin')
+    config.load(project=root)
+    assert config.os.environ['PATH'].split(config.os.pathsep)[0] == str(sdk / 'bin')
+
+
+def test_flutter_sdk_pin_without_flutter_refuses(tmp_path):
+    root = tmp_path / 'app'
+    root.mkdir()
+    (root / 'mkit.toml').write_text(
+        f'[app]\nkind = "flutter"\nflutter_sdk = "{(tmp_path / "nope").as_posix()}"\n', encoding='utf-8')
+    with pytest.raises(Exception) as e:
+        config.load(project=root)
+    assert e.value.code == 'BAD_CONFIG'
+
+
+def _flutter_app(tmp_path, extra):
+    root = tmp_path / 'app'
+    root.mkdir()
+    (root / 'mkit.toml').write_text(
+        '[app]\nname = "Demo"\nkind = "flutter"\npackage = "com.example.demo"\n' + extra, encoding='utf-8')
+    from mkit import kinds
+    return kinds.Flutter(config.load(project=root))
+
+
+def test_dart_defines_reach_gradle_and_xcode(tmp_path, monkeypatch):
+    from mkit import kinds
+    monkeypatch.setattr(kinds, 'defines_in_file', lambda: False)
+    import base64
+    kind = _flutter_app(tmp_path, 'dart_defines = { API_URL = "https://api.example.com/v1?a=1,b", FAKE = false }\n')
+    assert kind.dart_defines() == ['API_URL=https://api.example.com/v1?a=1,b', 'FAKE=false']
+    (arg,) = kind.gradle_args()
+    assert arg.startswith('-Pdart-defines=')
+    decoded = [base64.b64decode(p).decode() for p in arg.split('=', 1)[1].split(',')]
+    assert decoded == kind.dart_defines()
+    with kind.define_flags() as flags:
+        assert flags == ['--dart-define=API_URL=https://api.example.com/v1?a=1,b', '--dart-define=FAKE=false']
+
+
+def test_no_dart_defines_adds_nothing(tmp_path):
+    kind = _flutter_app(tmp_path, '')
+    with kind.define_flags() as flags:
+        assert kind.gradle_args() == [] and flags == []
+
+
+def test_bad_dart_defines_refuse(tmp_path):
+    for n, bad in enumerate(('dart_defines = "API=x"\n', 'dart_defines = { "bad key" = "x" }\n',
+                             'dart_defines = { API = ["x"] }\n')):
+        sub = tmp_path / f'case{n}'; sub.mkdir()
+        kind = _flutter_app(sub, bad)
+        with pytest.raises(Exception) as e:
+            kind.dart_defines()
+        assert e.value.code == 'BAD_CONFIG'
+
+
+def test_dart_defines_go_through_a_json_file_where_a_shell_would_split_them(tmp_path, monkeypatch):
+    from mkit import kinds
+    kind = _flutter_app(tmp_path, 'dart_defines = { API_URL = "https://x/?a=1&b=2", N = 3 }\n')
+    monkeypatch.setattr(kinds, 'defines_in_file', lambda: True)
+    with kind.define_flags() as flags:
+        (flag,) = flags
+        assert flag.startswith('--dart-define-from-file=')
+        path = Path(flag.split('=', 1)[1])
+        assert json.loads(path.read_text(encoding='utf-8')) == {'API_URL': 'https://x/?a=1&b=2', 'N': '3'}
+    assert not path.exists()
+
+
+def test_the_defines_file_is_removed_when_the_build_fails(tmp_path, monkeypatch):
+    from mkit import kinds
+    kind = _flutter_app(tmp_path, 'dart_defines = { A = "1" }\n')
+    monkeypatch.setattr(kinds, 'defines_in_file', lambda: True)
+    with pytest.raises(RuntimeError):
+        with kind.define_flags() as flags:
+            path = Path(flags[0].split('=', 1)[1])
+            raise RuntimeError('build failed')
+    assert not path.exists()
+
+
+def test_gradle_gets_defines_as_one_shell_safe_property(tmp_path):
+    import re
+    kind = _flutter_app(tmp_path, 'dart_defines = { API_URL = "https://x/?a=1&b=2;c=%d|e" }\n')
+    (arg,) = kind.gradle_args()
+    assert re.fullmatch(r'-Pdart-defines=[A-Za-z0-9+/=,]+', arg)
+
+
+@pytest.mark.parametrize('tasks, gets', [
+    ([':app:assembleRelease'], True), (['clean'], True), ([':app:bundleRelease', '--info'], True),
+    ([':app:connectedDebugAndroidTest'], False), ([':app:testDebugUnitTest'], False), (['test'], False),
+    ([':app:assembleDebug', ':app:testDebugUnitTest'], False), (['connectedCheck'], True)])
+def test_gradle_test_tasks_get_no_defines(tmp_path, tasks, gets):
+    kind = _flutter_app(tmp_path, 'dart_defines = { A = "1" }\n')
+    assert bool(kind.gradle_args_for(tasks)) is gets
+
+
+def test_the_pinned_flutter_sdk_reaches_gradle_through_local_properties(tmp_path, monkeypatch):
+    sdk = tmp_path / 'flutter-x'
+    _launcher(sdk)
+    monkeypatch.setenv('PATH', '/usr/bin')
+    kind = _flutter_app(tmp_path, f'flutter_sdk = "{sdk.as_posix()}"\n')
+    props = kind.root / 'android' / 'local.properties'
+    props.parent.mkdir()
+    props.write_text('sdk.dir=C\\:\\Android\\Sdk\nflutter.sdk=/old/flutter\nflutter.versionCode=3\n', encoding='utf-8')
+    kind.pin_flutter_sdk_for_gradle()
+    lines = props.read_text(encoding='utf-8').splitlines()
+    assert lines[0] == 'sdk.dir=C\\:\\Android\\Sdk' and lines[2] == 'flutter.versionCode=3'
+    assert lines[1] == 'flutter.sdk=' + str(sdk).replace('\\', '\\\\')
+    kind.pin_flutter_sdk_for_gradle()
+    assert props.read_text(encoding='utf-8').splitlines() == lines
+
+
+def test_nothing_is_written_to_local_properties_without_a_pin(tmp_path, monkeypatch):
+    monkeypatch.setenv('PATH', '/usr/bin')
+    kind = _flutter_app(tmp_path, '')
+    (kind.root / 'android').mkdir()
+    kind.pin_flutter_sdk_for_gradle()
+    assert not (kind.root / 'android' / 'local.properties').exists()
 
 
 # ------------------------------------------------------------------ secrets

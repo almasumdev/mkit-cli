@@ -1,10 +1,11 @@
 """products plan/apply against the fake Play: one-time products and their
 discount offers. Nothing here talks to the network."""
 import json
+from decimal import Decimal
 
 import pytest
 
-from mkit import cli
+from mkit import cli, output
 from mkit.cloud import auth, money
 
 from fakeplay import FakePlay
@@ -495,7 +496,7 @@ def test_without_an_ending_prices_are_unchanged():
     pricing = {'whole_unit': ['INR', 'BDT'], 'rates': {'INR': 94.79, 'BDT': 123.03, 'JPY': 150.0, 'CAD': 1.4}}
     assert money.price_for(pricing, 'INR', 4.99) == 499.0
     assert money.price_for(pricing, 'BDT', 0.99) == 199.0
-    assert money.price_for(pricing, 'JPY', 4.99) == 748.99
+    assert money.price_for(pricing, 'JPY', 4.99) == 799.0          # zero-decimal: whole units, never 748.99
     assert money.price_for(pricing, 'CAD', 3.99) == 5.99
     assert money.price_for(pricing, 'USD', 4.99) == 4.99
 
@@ -507,6 +508,155 @@ def test_an_ending_keeps_inr_whole_when_filling_regions():
     out = money.fill_regions([], [], converted, pricing, 1.99, {})
     prices = {c['regionCode']: money.amount_of(c['price']) for c in out}
     assert prices == {'IN': 99.0, 'JP': 399.0, 'US': 1.99, 'CA': 2.99}
+
+
+@pytest.mark.parametrize('amount, price', [
+    (0.88, 0.89), (0.97, 0.99), (0.99, 0.99), (0.72, 0.79), (1.0, 1.19), (1.02, 1.19), (1.12, 1.19),
+    (1.71, 1.79), (3.79, 3.79), (3.92, 3.99), (9.97, 9.99), (0.01, 0.19), (25.4, 25.49), (60.2, 60.49),
+    (103.0, 119.0), (99.5, 99.99), (159.0, 159.0), (401.0, 419.0), (412.0, 419.0), (1480.0, 1499.0),
+    (3049.0, 3099.0), (18450.0, 18999.0), (25700.0, 25999.0)])
+def test_ending_9_is_the_next_price_ending_in_9_never_09(amount, price):
+    got = money.ending_price(amount, '9')
+    assert got == price and got >= round(amount, 2)
+
+
+@pytest.mark.parametrize('amount, price', [
+    (0.5, 9), (3, 9), (46.2, 49), (49, 49), (49.5, 59), (97.5, 99), (99, 99), (99.5, 119), (103, 119),
+    (159, 159), (401, 419), (1480, 1499), (9990, 9999), (18450, 18999), (350, 359)])
+def test_ending_9_keeps_whole_unit_currencies_whole(amount, price):
+    got = money.ending_price(amount, '9', whole=True)
+    assert got == price and got == int(got) and got >= amount
+
+
+def test_ending_9_is_an_allowed_ending(capsys):
+    pricing = {'ending': '9', 'pin_nominal': ['EUR'], 'rates': {}}
+    out = money.fill_regions([], [], {'IN': {'currency': 'INR', 'amount': 103.0},
+                                      'JP': {'currency': 'JPY', 'amount': 350.0},
+                                      'DE': {'currency': 'EUR', 'amount': 0.9}}, pricing, 0.99, {})
+    assert {c['regionCode']: money.amount_of(c['price']) for c in out} == {'IN': 119, 'JP': 359, 'DE': 0.99}
+    with pytest.raises(Exception) as e:
+        money.fill_regions([], [], {'IN': {'currency': 'INR', 'amount': 103.0}}, {'ending': '7'}, 0.99, {})
+    assert e.value.code == 'BAD_PRODUCTS' and "'9'" in str(e.value)
+
+
+def test_with_ending_9_usd_is_the_anchor_even_with_nothing_pinned():
+    nine = {'pin_nominal': [], 'ending': '9'}
+    assert money.price_for(nine, 'USD', 4.99) == 4.99
+    assert money._eur_anchor(nine, 4.99) == 4.99
+    assert money.price_for({**nine, 'rates': {'EUR': 0.86}}, 'EUR', 3.0) == 2.59   # a rate still counts
+    body = money.base_plan_body(nine, {'usd': 3.0})
+    assert money.amount_of(body['otherRegionsConfig']['usdPrice']) == 3.0
+    assert money.amount_of(body['otherRegionsConfig']['eurPrice']) == 3.0
+    # The other endings keep asking for a USD rate when nothing is pinned.
+    for ending in ('99', '49/99'):
+        with pytest.raises(Exception) as e:
+            money.price_for({'pin_nominal': [], 'ending': ending}, 'USD', 4.99)
+        assert e.value.code == 'BAD_PRODUCTS'
+
+
+def test_ending_9_scales_every_price_from_one_large_conversion():
+    reference = {'KE': {'currency': 'KES', 'amount': 16030.0}}
+    assert money.scaled(reference, 0.99) == {'KE': {'currency': 'KES', 'amount': Decimal('158.697')}}
+    assert money.ending_price(money.scaled(reference, 0.99)['KE']['amount'], '9') == 159.0
+    assert money.ending_price(money.scaled(reference, 4.99)['KE']['amount'], '9') == 819.0  # 799.9; 809 ends in 09
+
+
+def test_ending_9_prices_from_one_conversion_of_100_dollars(capsys, monkeypatch, app):
+    fake = FakePlay()
+    fake.money.convert.update({'DE': ('EUR', 0.9), 'BD': ('BDT', 150), 'AE': ('AED', 3.9)})
+    asked = []
+    convert = fake.money.convertRegionPrices
+    fake.money.convertRegionPrices = lambda packageName, body: (asked.append(int(body['price']['units'])),
+                                                                convert(packageName, body))[1]
+    _write(app, SUBS.replace('regions_version = "2022/02"\n',
+                             'regions_version = "2022/02"\n[pricing]\nending = "9"\npin_nominal = []\n'
+                             'whole_unit = ["INR"]\n'))
+    assert _apply(capsys, monkeypatch, app, fake)[0] == 0
+    base = fake.money.subs['cloud_monthly']['basePlans'][0]
+    prices = {c['regionCode']: money.amount_of(c['price']) for c in base['regionalConfigs']}
+    # 0.99 of 90 INR is 89.1 (whole: 99), 150 BDT 148.5 (149), 3.9 AED 3.861 (3.89), EUR 0.891 (0.99).
+    assert prices == {'AE': 3.89, 'BD': 149, 'DE': 0.99, 'IN': 99, 'US': 0.99}
+    assert base['otherRegionsConfig']['usdPrice'] == money.money('USD', 0.99)
+    assert base['otherRegionsConfig']['eurPrice'] == money.money('EUR', 0.99)
+    assert set(asked) == {100}
+    assert _plan(capsys, monkeypatch, app, fake)[0] == 0
+
+
+@pytest.mark.parametrize('ending, amount, price', [
+    ('9', 0.891, 0.99), ('9', 1.0001, 1.19), ('99', 3.991, 4.99), ('99', 0.991, 1.99), ('49/99', 1.491, 1.99),
+    ('49/99', 0.491, 0.99), ('9', Decimal('0.891'), 0.99)])
+def test_the_conversion_is_not_rounded_to_the_cent_before_choosing(ending, amount, price):
+    assert money.ending_price(amount, ending) == price
+
+
+@pytest.mark.parametrize('ending, amount, price', [
+    ('9', 99.001, 119), ('99', 99.001, 199), ('49/99', 49.001, 99), ('49/99', 9999.001, 10499),
+    ('9', 98.9999, 99), ('9', 99.4, 119)])
+def test_whole_prices_are_not_rounded_before_choosing(ending, amount, price):
+    assert money.ending_price(amount, ending, whole=True) == price
+
+
+def test_a_rate_priced_region_uses_the_exact_conversion():
+    pricing = {'ending': '9', 'pin_nominal': [], 'rates': {'EUR': 0.9}}
+    assert money.price_for(pricing, 'EUR', 0.99) == 0.99    # 0.891, not 0.89
+
+
+def test_scaling_keeps_every_digit():
+    reference = {'DE': {'currency': 'EUR', 'amount': 89.90}}
+    amount = money.scaled(reference, 0.99)['DE']['amount']
+    assert amount == Decimal('0.89001') and not isinstance(amount, float)
+    assert money.ending_price(amount, '9') == 0.99          # not 0.89
+
+
+@pytest.mark.parametrize('ending, amount, price', [
+    ('9', 99.999, 119), ('9', 999.01, 1099), ('9', 9999.01, 10999), ('9', 9.995, 10.49),
+    ('99', 99.999, 199), ('99', 9999.01, 10099), ('49/99', 99.999, 149), ('49/99', 9999.01, 10499)])
+def test_a_candidate_past_a_tier_takes_the_next_tiers_ending(ending, amount, price):
+    assert money.ending_price(amount, ending) == price
+
+
+@pytest.mark.parametrize('ending', ['9', '49/99', '99'])
+def test_a_price_never_passes_playss_maximum_for_its_currency(ending):
+    # Play's KRW maximum is 600,000: 4 x a 150,000 conversion of $100 would end at 600,999.
+    pricing = {'ending': ending, 'pin_nominal': ['USD']}
+    converted = money.scaled({'KR': {'currency': 'KRW', 'amount': 150000.0}}, 400.0)
+    out = money.fill_regions([], [], converted, pricing, 400.0, {})
+    price = money.amount_of(out[0]['price'])
+    assert price <= money.MAX_PRICE['KRW'] and price >= 599000 and price == int(price)
+    assert any('KRW' in w for w in output.out.warnings)
+
+
+def test_the_cap_steps_down_to_the_largest_price_with_the_ending():
+    assert money.ending_price_below(600000, '9', whole=True) == 599999
+    assert money.ending_price_below(600000, '99', whole=True) == 599999
+    assert money.ending_price_below(600000, '49/99', whole=True) == 599999
+    assert money.ending_price_below(120.5, '9', whole=True) == 119
+    assert money.ending_price_below(109.5, '9', whole=True) == 99          # 109 ends in 09
+    assert money.ending_price_below(99.99, '9') == 99.99
+    assert money.ending_price_below(1.1, '9') == 0.99                       # 1.09 ends in 09
+
+
+def test_a_rate_priced_region_is_capped_too():
+    pricing = {'ending': '9', 'pin_nominal': [], 'rates': {'KRW': 1500.0}}
+    assert money.price_for(pricing, 'KRW', 400.0) == 599999.0
+
+
+def test_anchor_only_changes_show_in_the_plan(capsys, monkeypatch, app):
+    base = ('regions_version = "2022/02"\n[pricing]\nending = "9"\npin_nominal = []\n%s'
+            '[[product]]\nid = "pro"\nusd = 3\ntitle = "Pro"\n'
+            '[[subscription]]\nid = "cloud"\nbase_plan = "monthly"\nperiod = "P1M"\nusd = 3\ntitle = "Cloud"\n')
+    fake = FakePlay()
+    _write(app, base % '[pricing.rates]\nEUR = 0.86\n')
+    assert _apply(capsys, monkeypatch, app, fake)[0] == 0
+    assert _plan(capsys, monkeypatch, app, fake)[0] == 0
+    _write(app, base % '')                  # EUR 2.59 -> 3.0 for markets Play adds later
+    code, data = _plan(capsys, monkeypatch, app, fake)
+    assert code == 10
+    changes = {c['kind']: c for c in data['result']['changes']}
+    assert changes['product']['anchors'] == {'eur': {'from': 2.59, 'to': 3.0}}
+    assert changes['subscription']['anchors'] == {'eur': {'from': 2.59, 'to': 3.0}}
+    assert _apply(capsys, monkeypatch, app, fake)[0] == 0
+    assert _plan(capsys, monkeypatch, app, fake)[0] == 0
 
 
 def test_an_ending_prices_every_region_and_replaces_live_prices(capsys, monkeypatch, app):
@@ -715,3 +865,301 @@ def test_the_base_plan_play_already_marks_legacy_stays_the_only_one(capsys, monk
     code, _ = _apply(capsys, monkeypatch, app, fake)
     assert code == 0 and _legacy(fake) == ['yearly']
 
+
+
+# ------------------------------------------------------------------ intro price
+
+INTRO = AI_MONTHLY.replace('trial = "P3D"\n', 'trial = "P3D"\nintro_usd = 0.99\nintro_period = "P1M"\n')
+INTRO_KEY = ('ai_plan', 'monthly', 'intro')
+
+
+def _intro_changes(data):
+    return [c for c in data['result']['changes'] if c['kind'] == 'intro']
+
+
+def test_an_intro_price_is_one_discounted_phase_for_new_customers_of_this_subscription():
+    item = {'id': 'ai_plan', 'base_plan': 'monthly', 'usd': 2.99, 'title': 'AI',
+            'intro_usd': 0.99, 'intro_period': 'P1M'}
+    body = money.subscription_body(PRICING, item)
+    prices = [{'regionCode': 'US', 'price': money.money('USD', 0.99)},
+              {'regionCode': 'IN', 'price': money.money('INR', 99)}]
+    offer = money.intro_body('com.x', PRICING, item, body['basePlans'][0], prices)
+    phase, = offer['phases']
+    assert offer['offerId'] == 'intro' and offer['basePlanId'] == 'monthly'
+    assert phase['recurrenceCount'] == 1 and phase['duration'] == 'P1M'
+    assert {c['regionCode']: money.amount_of(c['price']) for c in phase['regionalConfigs']} == {'US': 0.99, 'IN': 99}
+    assert phase['otherRegionsConfig']['otherRegionsPrices']['usdPrice'] == money.money('USD', 0.99)
+    assert offer['targeting']['acquisitionRule']['scope'] == {'thisSubscription': {}}
+
+
+def test_intro_is_created_prices_each_region_like_the_plan_and_is_then_unchanged(capsys, monkeypatch, app):
+    fake = _live(capsys, monkeypatch, app, AI_MONTHLY)
+    _write(app, INTRO)
+    code, data = _plan(capsys, monkeypatch, app, fake)
+    intro, = _intro_changes(data)
+    assert code == 10 and (intro['action'], intro['id'], intro['offer']) == ('create', 'ai_plan/intro', 'intro')
+    assert 'body' not in intro
+
+    code, _ = _apply(capsys, monkeypatch, app, fake)
+    assert code == 0
+    assert fake.money.calls == [('trial.create', 'ai_plan', 'monthly', 'intro'),
+                                ('trial.activate', 'ai_plan', 'monthly', 'intro')]
+    offer = fake.money.trials[INTRO_KEY]
+    assert offer['state'] == 'ACTIVE'
+    phase, = offer['phases']
+    plan = {c['regionCode']: money.amount_of(c['price'])
+            for c in fake.money.subs['ai_plan']['basePlans'][0]['regionalConfigs']}
+    prices = {c['regionCode']: money.amount_of(c['price']) for c in phase['regionalConfigs']}
+    assert set(prices) == set(plan) and prices['US'] == 0.99 and prices['IN'] == round(0.99 * fake.money.CONVERT['IN'][1], 2)
+    assert all(prices[r] < plan[r] for r in prices)
+    assert _plan(capsys, monkeypatch, app, fake)[0] == 0
+
+
+def test_intro_follows_the_ending_rule_like_the_plan(capsys, monkeypatch, app):
+    text = INTRO.replace('regions_version = "2022/02"\n', 'regions_version = "2022/02"\n[pricing]\nending = "99"\n')
+    fake = FakePlay()
+    _write(app, text)
+    assert _apply(capsys, monkeypatch, app, fake)[0] == 0
+    phase, = fake.money.trials[INTRO_KEY]['phases']
+    prices = {c['regionCode']: money.amount_of(c['price']) for c in phase['regionalConfigs']}
+    # 0.99 USD is 89.1 INR: the next price ending in 99 is 89.99.
+    assert prices == {'US': 0.99, 'IN': 89.99}
+    assert _plan(capsys, monkeypatch, app, fake)[0] == 0
+
+
+def test_a_changed_intro_price_or_length_is_a_difference(capsys, monkeypatch, app):
+    fake = _live(capsys, monkeypatch, app, INTRO)
+    _write(app, INTRO.replace('intro_usd = 0.99', 'intro_usd = 1.49'))
+    code, data = _plan(capsys, monkeypatch, app, fake)
+    intro, = _intro_changes(data)
+    assert code == 10 and intro['action'] == 'update' and intro['state'] == 'ACTIVE'
+    assert intro['prices']['US'] == {'from': 0.99, 'to': 1.49} and intro['anchors']['usd']['to'] == 1.49
+    assert _apply(capsys, monkeypatch, app, fake)[0] == 0
+    assert ('trial.patch', *INTRO_KEY) in fake.money.calls
+    assert not [c for c in fake.money.calls if c[0] == 'trial.activate']
+    assert _plan(capsys, monkeypatch, app, fake)[0] == 0
+
+    _write(app, INTRO.replace('intro_usd = 0.99', 'intro_usd = 1.49').replace('"P1M"\n', '"P3M"\n'))
+    code, data = _plan(capsys, monkeypatch, app, fake)
+    intro, = _intro_changes(data)
+    assert intro['action'] == 'update' and intro['from'] == 'P1M' and intro['intro_period'] == 'P3M'
+    assert _apply(capsys, monkeypatch, app, fake)[0] == 0
+    assert fake.money.trials[INTRO_KEY]['phases'][0]['duration'] == 'P3M'
+    assert _plan(capsys, monkeypatch, app, fake)[0] == 0
+
+
+def test_a_draft_intro_is_activated(capsys, monkeypatch, app):
+    fake = _live(capsys, monkeypatch, app, INTRO)
+    fake.money.trials[INTRO_KEY]['state'] = 'DRAFT'
+    code, data = _plan(capsys, monkeypatch, app, fake)
+    assert code == 10 and _intro_changes(data)[0]['action'] == 'activate'
+
+
+def test_a_trial_and_an_intro_on_one_plan_are_two_offers(capsys, monkeypatch, app):
+    fake = FakePlay()
+    _write(app, INTRO)
+    code, data = _plan(capsys, monkeypatch, app, fake)
+    assert [(c['kind'], c['id']) for c in data['result']['changes']] == [
+        ('subscription', 'ai_plan'), ('trial', 'ai_plan/free-trial'), ('intro', 'ai_plan/intro')]
+    assert _apply(capsys, monkeypatch, app, fake)[0] == 0
+    assert {k: t['state'] for k, t in fake.money.trials.items()} == {
+        ('ai_plan', 'monthly', 'free-trial'): 'ACTIVE', INTRO_KEY: 'ACTIVE'}
+    trial = fake.money.trials[('ai_plan', 'monthly', 'free-trial')]
+    assert trial['phases'][0]['regionalConfigs'][0] == {'regionCode': 'DE', 'free': {}} \
+        or all('free' in c for c in trial['phases'][0]['regionalConfigs'])
+    assert trial['targeting']['acquisitionRule']['scope'] == {'anySubscriptionInApp': {}}
+    assert fake.money.trials[INTRO_KEY]['targeting']['acquisitionRule']['scope'] == {'thisSubscription': {}}
+    assert _plan(capsys, monkeypatch, app, fake)[0] == 0
+
+
+def test_each_base_plan_can_carry_its_own_intro(capsys, monkeypatch, app):
+    text = AI.replace('trial = "P3D"\n', 'intro_usd = 0.99\nintro_period = "P1M"\nintro_id = "first-month"\n', 1)
+    text = text.replace('usd = 19.99\n', 'usd = 19.99\nintro_usd = 9.99\nintro_period = "P1Y"\n')
+    fake = FakePlay()
+    _write(app, text)
+    code, data = _plan(capsys, monkeypatch, app, fake)
+    assert [c['id'] for c in _intro_changes(data)] == ['ai_plan/monthly/first-month', 'ai_plan/yearly/intro']
+    assert _apply(capsys, monkeypatch, app, fake)[0] == 0
+    assert ('ai_plan', 'monthly', 'first-month') in fake.money.trials
+    assert ('ai_plan', 'yearly', 'intro') in fake.money.trials
+    assert _plan(capsys, monkeypatch, app, fake)[0] == 0
+
+
+def test_human_plan_shows_the_intro(capsys, monkeypatch, app):
+    fake = _live(capsys, monkeypatch, app, AI_MONTHLY)
+    _write(app, INTRO)
+    monkeypatch.setattr(auth, 'play', lambda ctx, timeout=None: fake)
+    cli.main(['--human', '--project', str(app), 'products', 'plan'])
+    assert 'ai_plan/intro  0.99 USD for P1M, then activate' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('change, needle', [
+    (('intro_usd = 0.99', 'intro_usd = 0'), 'at least 0.01'),
+    (('intro_usd = 0.99', 'intro_usd = -1'), 'at least 0.01'),
+    (('intro_usd = 0.99', 'intro_usd = "cheap"'), 'must be a number'),
+    (('intro_usd = 0.99', 'intro_usd = 2.99'), 'below the recurring'),
+    (('intro_usd = 0.99', 'intro_usd = 5'), 'below the recurring'),
+    (('intro_period = "P1M"', 'intro_period = "1 month"'), 'intro_period'),
+    (('intro_period = "P1M"', 'intro_period = "PT1H"'), 'intro_period'),
+    (('intro_period = "P1M"', 'intro_period = "P0M"'), 'intro_period'),
+    (('intro_period = "P1M"\n', ''), 'needs intro_period'),
+    (('intro_usd = 0.99\n', ''), 'needs intro_usd'),
+    (('intro_period = "P1M"', 'intro_period = "P1M"\nintro_id = "Intro Offer"'), 'intro_id'),
+    (('intro_period = "P1M"', 'intro_period = "P1M"\nintro_id = "free-trial"'), 'trial offer id'),
+])
+def test_a_bad_intro_is_refused_before_play_is_called(app, change, needle):
+    with pytest.raises(Exception) as e:
+        _load(app, INTRO.replace(*change))
+    assert e.value.code == 'BAD_PRODUCTS' and 'ai_plan' in str(e.value) and needle in str(e.value)
+
+
+def test_intro_keys_belong_to_each_base_plan_entry(app):
+    text = AI.replace('trial = "P3D"\n', 'intro_usd = 0.99\nintro_period = "P1M"\n', 1)
+    data = _load(app, text)
+    monthly, yearly = data['subscription'][0]['plans']
+    assert monthly['intro_usd'] == 0.99 and 'intro_usd' not in yearly
+
+
+# ------------------------------------------------------------------ intro price: review fixes
+
+def _tamper(fake, **changes):
+    fake.money.trials[INTRO_KEY].update(changes)
+
+
+def test_an_intro_not_below_the_plan_price_in_a_region_stops_plan_before_any_request(capsys, monkeypatch, app):
+    fake = _live(capsys, monkeypatch, app, AI_MONTHLY)
+    # The plan is cheap in IN (a price set by hand), so 0.99 USD converts to 89.1 INR, above it.
+    for c in fake.money.subs['ai_plan']['basePlans'][0]['regionalConfigs']:
+        if c['regionCode'] == 'IN':
+            c['price'] = money.money('INR', 50)
+    _write(app, INTRO)
+    code, data = _plan(capsys, monkeypatch, app, fake)
+    assert code == 2 and data['error']['code'] == 'BAD_PRODUCTS'
+    assert 'IN' in data['error']['message'] and 'not below' in data['error']['message']
+    code, data = _apply(capsys, monkeypatch, app, fake)
+    assert code == 2 and not fake.money.calls and not fake.money.trials.get(INTRO_KEY)
+
+
+def test_a_base_region_without_a_price_is_skipped_and_one_without_an_intro_price_is_an_error():
+    item = {'id': 'ai_plan', 'base_plan': 'monthly', 'usd': 2.99, 'title': 'AI',
+            'intro_usd': 0.99, 'intro_period': 'P1M'}
+    base = money.subscription_body(PRICING, item)['basePlans'][0]
+    base['regionalConfigs'].append({'regionCode': 'DE', 'newSubscriberAvailability': False})   # no price
+    prices = [{'regionCode': 'US', 'price': money.money('USD', 0.99)},
+              {'regionCode': 'IN', 'price': money.money('INR', 99)}]
+    offer = money.intro_body('com.x', PRICING, item, base, prices)
+    assert sorted(c['regionCode'] for c in offer['regionalConfigs']) == ['IN', 'US']
+    base['regionalConfigs'].append({'regionCode': 'FR', 'price': money.money('EUR', 2.99)})
+    with pytest.raises(Exception) as e:
+        money.intro_body('com.x', PRICING, item, base, prices)
+    assert e.value.code == 'BAD_PRODUCTS' and 'FR' in str(e.value)
+
+
+def test_a_plan_region_that_play_cannot_convert_is_never_dropped_silently(capsys, monkeypatch, app):
+    fake = _live(capsys, monkeypatch, app, AI_MONTHLY)
+    fake.money.subs['ai_plan']['basePlans'][0]['regionalConfigs'].append(
+        {'regionCode': 'DE', 'price': money.money('EUR', 2.99), 'newSubscriberAvailability': True})
+    _write(app, INTRO)
+    code, data = _plan(capsys, monkeypatch, app, fake)
+    assert code == 2 and 'DE' in data['error']['message']
+
+
+def test_a_paid_intro_under_the_trial_id_is_a_trial_change(capsys, monkeypatch, app):
+    fake = _live(capsys, monkeypatch, app, INTRO)
+    text = INTRO.replace('intro_period = "P1M"', 'intro_period = "P1M"\nintro_id = "paid"').replace(
+        'trial = "P3D"', 'trial = "P1M"\ntrial_id = "intro"')
+    _write(app, text)
+    code, data = _plan(capsys, monkeypatch, app, fake)
+    trial, = [c for c in data['result']['changes'] if c['kind'] == 'trial']
+    assert code == 10 and trial['action'] == 'update' and trial['paid'] is True
+    assert trial['from'] == 'P1M' and trial['offer'] == 'intro'
+    assert _apply(capsys, monkeypatch, app, fake)[0] == 0
+    assert all('free' in c for c in fake.money.trials[INTRO_KEY]['phases'][0]['regionalConfigs'])
+    assert _plan(capsys, monkeypatch, app, fake)[0] == 0
+
+
+@pytest.mark.parametrize('what, change', [
+    ('targeting', {'targeting': {'acquisitionRule': {'scope': {'anySubscriptionInApp': {}}}}}),
+    ('missing targeting', {'targeting': {}}),
+    ('tags', {'offerTags': [{'tag': 'other'}]}),
+])
+def test_intro_targeting_and_tags_are_compared(capsys, monkeypatch, app, what, change):
+    fake = _live(capsys, monkeypatch, app, INTRO)
+    _tamper(fake, **change)
+    code, data = _plan(capsys, monkeypatch, app, fake)
+    intro, = _intro_changes(data)
+    assert code == 10 and intro['action'] == 'update'
+    assert intro['targeting'] is (what != 'tags') and intro['tags'] is (what == 'tags')
+    assert _apply(capsys, monkeypatch, app, fake)[0] == 0
+    assert _plan(capsys, monkeypatch, app, fake)[0] == 0
+    if what == 'tags':
+        assert {t['tag'] for t in fake.money.trials[INTRO_KEY]['offerTags']} == {'other', 'intro'}
+
+
+def test_a_tag_added_in_play_console_is_kept_and_no_difference(capsys, monkeypatch, app):
+    fake = _live(capsys, monkeypatch, app, INTRO)
+    fake.money.trials[INTRO_KEY]['offerTags'].append({'tag': 'console'})
+    assert _plan(capsys, monkeypatch, app, fake)[0] == 0
+
+
+def test_intro_availability_for_new_subscribers_is_compared(capsys, monkeypatch, app):
+    fake = _live(capsys, monkeypatch, app, INTRO)
+    offer = fake.money.trials[INTRO_KEY]
+    offer['regionalConfigs'][0]['newSubscriberAvailability'] = False
+    code, data = _plan(capsys, monkeypatch, app, fake)
+    intro, = _intro_changes(data)
+    assert code == 10 and intro['unavailable'] == [offer['regionalConfigs'][0]['regionCode']]
+    assert _apply(capsys, monkeypatch, app, fake)[0] == 0
+    assert _plan(capsys, monkeypatch, app, fake)[0] == 0
+    fake.money.trials[INTRO_KEY]['otherRegionsConfig']['otherRegionsNewSubscriberAvailability'] = False
+    code, data = _plan(capsys, monkeypatch, app, fake)
+    assert code == 10 and _intro_changes(data)[0]['other_regions_off'] is True
+
+
+def test_a_changed_currency_is_a_price_difference():
+    want = [{'regionCode': 'IN', 'price': money.money('INR', 89.99)}]
+    have = [{'regionCode': 'IN', 'price': money.money('USD', 89.99)}]
+    diff = money._price_diff(have, want, 'price')
+    assert diff == {'IN': {'from': 'USD 89.99', 'to': 'INR 89.99'}}
+    assert money._price_diff(want, want, 'price') == {}
+    assert money._price_diff(have, [{'regionCode': 'IN', 'price': money.money('USD', 90)}], 'price') == {
+        'IN': {'from': 89.99, 'to': 90.0}}
+
+
+def test_zero_decimal_currencies_are_whole_units_without_an_ending():
+    pricing = {'rates': {'JPY': 150.0}, 'pin_nominal': ['USD']}
+    assert money.price_for(pricing, 'JPY', 1.49) == 299.0          # 223.5 yen, never 223.99
+    assert money.price_for({**pricing, 'rates': {'EUR': 0.9}}, 'EUR', 1.49) == 1.99   # decimals stay
+
+
+@pytest.mark.parametrize('change, needle', [
+    (('intro_usd = 0.99', 'intro_usd = 0.004'), 'at least 0.01'),
+    (('intro_usd = 0.99', 'intro_usd = 2.994'), 'below the recurring'),
+    (('intro_usd = 0.99', 'intro_usd = true'), 'must be a number'),
+    (('intro_usd = 0.99', 'intro_usd = nan'), 'must be a number'),
+    (('intro_usd = 0.99', 'intro_usd = inf'), 'must be a number'),
+    (('usd = 2.99', 'usd = "2.99"'), 'usd'),
+    (('usd = 2.99', 'usd = true'), 'usd'),
+    (('intro_period = "P1M"', 'intro_period = 1'), 'intro_period'),
+    (('intro_period = "P1M"', 'intro_period = "P1M\\n"'), 'intro_period'),
+    (('intro_period = "P1M"', 'intro_period = "P1M"\nintro_id = 123'), 'intro_id'),
+    (('intro_period = "P1M"', 'intro_period = "P1M"\nintro_id = "ok\\n"'), 'intro_id'),
+])
+def test_more_bad_intro_values_are_refused(app, change, needle):
+    with pytest.raises(Exception) as e:
+        _load(app, INTRO.replace(*change))
+    assert e.value.code == 'BAD_PRODUCTS' and needle in str(e.value)
+
+
+def test_a_numeric_trial_id_is_refused_so_it_cannot_slip_past_the_id_check(app):
+    with pytest.raises(Exception) as e:
+        _load(app, INTRO.replace('trial = "P3D"', 'trial = "P3D"\ntrial_id = 123'))
+    assert e.value.code == 'BAD_PRODUCTS' and 'trial_id' in str(e.value)
+
+
+def test_a_phase_only_intro_update_explains_itself(capsys, monkeypatch, app):
+    fake = _live(capsys, monkeypatch, app, INTRO)
+    fake.money.trials[INTRO_KEY]['phases'][0]['recurrenceCount'] = 2
+    monkeypatch.setattr(auth, 'play', lambda ctx, timeout=None: fake)
+    cli.main(['--human', '--project', str(app), 'products', 'plan'])
+    assert 'billing phases change: 1 phase(s), recurrence 2 -> 1' in capsys.readouterr().out

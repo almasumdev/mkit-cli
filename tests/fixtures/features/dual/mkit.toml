@@ -1,0 +1,6 @@
+requires = ">=0.1"
+[app]
+kind = "flutter"
+package = "com.example.app"
+[play]
+[appstore]

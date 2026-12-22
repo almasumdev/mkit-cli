@@ -55,7 +55,7 @@ def _git(cwd, *args):
 
 
 @pytest.fixture
-def ios_app(tmp_path, isolated, p8, monkeypatch):
+def ios_app(tmp_path, isolated, p8, monkeypatch, play_signer):
     """A Flutter app with [appstore] (and, by marker, [play]) in a git repo."""
     root = tmp_path / 'app'
     root.mkdir()
@@ -637,7 +637,7 @@ def test_promote_ios_submits_with_what_testers_were_told(ios_app, asc, capsys):
 
 def test_promote_to_a_play_track_leaves_ios_alone(ios_app, asc, capsys, monkeypatch):
     _with_play(ios_app)
-    monkeypatch.setattr(play, 'promote', lambda ctx, kind, source, dest, rollout, dry_run:
+    monkeypatch.setattr(play, 'promote', lambda ctx, kind, source, dest, rollout, dry_run, **kw:
                         [{'factor': 'phone', 'from': 'internal', 'to': 'alpha', 'versionCodes': ['3'],
                           'status': 'completed', 'name': '1.0.2'}])
     code, data = _run(capsys, '--project', str(ios_app), 'promote', 'closed', '--yes', '--confirm', 'com.example.demo')
@@ -650,7 +650,7 @@ def test_promote_to_a_play_track_leaves_ios_alone(ios_app, asc, capsys, monkeypa
 def test_promote_with_nothing_on_testflight_still_moves_play(ios_app, asc, capsys, monkeypatch):
     _with_play(ios_app)
     moved = []
-    monkeypatch.setattr(play, 'promote', lambda ctx, kind, source, dest, rollout, dry_run: moved.append(dest) or
+    monkeypatch.setattr(play, 'promote', lambda ctx, kind, source, dest, rollout, dry_run, **kw: moved.append(dest) or
                         [{'factor': 'phone', 'from': 'internal', 'to': 'production', 'versionCodes': ['3'],
                           'status': 'completed', 'name': '1.0.2'}])
     code, data = _run(capsys, '--project', str(ios_app), 'promote', '--yes', '--confirm', 'com.example.demo')

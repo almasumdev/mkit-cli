@@ -19,7 +19,7 @@ def esc(value):
 
 
 def enabled(ctx):
-    return ctx.project.has('notify.telegram') and ctx.secrets.has('TELEGRAM')
+    return ctx.project.allows('release.notify') and ctx.project.has('notify.telegram') and ctx.secrets.has('TELEGRAM')
 
 
 def message(ctx, subject, headline, fields=()):

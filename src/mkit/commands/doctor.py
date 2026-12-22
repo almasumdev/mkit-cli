@@ -17,9 +17,11 @@ import shutil
 import sys
 from pathlib import Path
 
-from .. import __version__, config, kinds, platforms
+from .. import __version__, company, config, kinds, optional, platforms
 from ..errors import FAILED, MkitError
 from ..registry import command
+
+_LOCAL = optional.load('local_extras')
 
 # feature -> credentials it cannot work without
 FEATURE_CREDENTIALS = {
@@ -27,6 +29,7 @@ FEATURE_CREDENTIALS = {
     'appstore': ('APP_STORE_CONNECT',),
     'firebase': ('FIREBASE_SERVICE_ACCOUNT',),
     'notify.telegram': ('TELEGRAM',),
+    **(_LOCAL.FEATURE_CREDENTIALS if _LOCAL else {}),
 }
 
 # Store keys with **no default**, and the commands that cannot run without
@@ -46,12 +49,15 @@ STORE_KEYS = {
 FEATURE_WHAT = {
     'play': 'Google Play: upload, tracks, listing, products, reviews, vitals',
     'appstore': 'App Store Connect: TestFlight upload, App Store review, reviews',
+    'datasafety': 'data collection declarations',
     'store': 'store listing, art, what\'s new and data safety files',
     'firebase': 'Firestore rules, update doc, Remote Config, symbols',
     'notify.telegram': 'Telegram message after deploy and promote',
     'aso': 'keyword rank and winnability checks',
     'hooks': 'project-specific scripts at fixed pipeline points',
     'art': 'Play screenshots and the feature graphic, drawn from device captures',
+    **(_LOCAL.FEATURE_WHAT if _LOCAL else {}),
+    'ui': 'the shared UI kit, synced into the app as source and checked for hand edits',
 }
 
 
@@ -82,6 +88,8 @@ def find_tool(name, project=None):
 
 
 def _credential(ctx, name):
+    if ctx.secrets.locked:
+        return {'name': name, 'status': 'locked'}   # no company: no company secret is read
     source = ctx.secrets.source(name)
     if not source:
         return {'name': name, 'status': 'missing'}
@@ -124,13 +132,27 @@ def doctor(ctx, args):
             if not project.get(key):
                 report['problems'].append(f'{key} is not set in mkit.toml')
 
-    ios = bool(project and project.has('appstore'))
-    wanted = ['git'] + ([] if ios and not project.has('play') else ['adb'])
-    if project and project.kind == 'flutter':
-        wanted.append('flutter')
-    if ios and platforms.is_mac():
-        wanted += ['xcrun', 'xcodebuild']
-    if project and project.section('firebase').get('rules'):
+    if project is not None and project.company_state != 'legacy':
+        _company_checks(ctx, report)
+
+    if project and project.has('use'):
+        wanted = []
+        if any(project.allows(k) for k in ('release.deploy', 'core.bump', 'release.checks.notes-changed')):
+            wanted.append('git')
+        if any(project.allows(k) for k in ('core.run', 'core.devices', 'core.logs', 'firebase.debug-app')):
+            wanted.append('adb')
+        if project.kind == 'flutter' and (project.allows('core.run') or project.allows('release.deploy')):
+            wanted.append('flutter')
+        if platforms.is_mac() and project.allows('release.deploy.testflight'):
+            wanted += ['xcrun', 'xcodebuild']
+    else:
+        ios = bool(project and project.has('appstore'))
+        wanted = ['git'] + ([] if ios and not project.has('play') else ['adb'])
+        if project and project.kind == 'flutter':
+            wanted.append('flutter')
+        if ios and platforms.is_mac():
+            wanted += ['xcrun', 'xcodebuild']
+    if project and project.allows('firebase.rules') and project.section('firebase').get('rules'):
         wanted.append('firebase')
     for tool in wanted:
         path = find_tool(tool, project)
@@ -141,22 +163,29 @@ def doctor(ctx, args):
     if project:
         for feature in config.FEATURES:
             entry = {'feature': feature, 'what': FEATURE_WHAT.get(feature, ''), 'credentials': []}
-            if not project.has(feature):
+            if feature == 'datasafety' and not project.has('use'):
+                continue
+            if not project.selection.uses_table(feature):
                 entry['status'] = 'off'
             else:
                 creds = [_credential(ctx, n) for n in FEATURE_CREDENTIALS.get(feature, ())]
                 entry['credentials'] = creds
                 bad = [c for c in creds if c['status'] != 'ok']
                 entry['status'] = 'broken' if bad else 'on'
-                if feature == 'appstore':
+                if feature == 'appstore' and project.allows('release.deploy.testflight'):
                     _ios_checks(project, entry, report)
+                if _LOCAL:
+                    _LOCAL.doctor_checks(feature, project, entry, report)
                 if feature == 'store':
-                    missing = [k for k in STORE_KEYS if not project.get(f'store.{k}')]
+                    missing = [k for k in STORE_KEYS if project.allows('store.' + k.removesuffix('_dir'))
+                               and not project.get(f'store.{k}')]
                     entry['missing'] = missing
                     for key in missing:
                         report['unavailable'].append(
                             f'[store] has no {key}, so `mkit {STORE_KEYS[key]}` cannot run')
                 for c in bad:
+                    if c['status'] == 'locked':
+                        continue   # the one "no company" problem below says it
                     report['problems'].append(
                         f'[{feature}] {c["name"]} is {c["status"]}'
                         + (f': {c["error"]}' if c.get('error') else
@@ -168,6 +197,26 @@ def doctor(ctx, args):
     if report['problems']:
         ctx.exit_code = FAILED
     return report
+
+
+def _company_checks(ctx, report):
+    """Which company this app belongs to, and every cross-check, read-only."""
+    project = ctx.project
+    report['company'] = company.report(project)
+    if project.company is None:
+        error = company.no_company(project)
+        report['problems'].append(f'{error.message}. {error.hint}')
+        return
+    try:
+        found = company.check(project, ctx.secrets)
+    except MkitError as error:
+        report['problems'].append(error.message)
+        return
+    report['company']['checks'] = found.as_dict()
+    report['problems'].extend(found.as_dict()['problems'])
+    ignored = list(getattr(ctx.secrets, 'rejected', None) or {})
+    if ignored:
+        report['company']['rejected_secrets'] = list(ctx.secrets.rejected.values())
 
 
 def _ios_checks(project, entry, report):
@@ -195,6 +244,14 @@ def _print_report(out, report):
     if proj:
         out.heading(f'{proj["name"]}   {proj["kind"] or "?"}   {proj["package"] or "?"}')
         out.line(f'  {proj["root"]}', 'dim')
+        me = report.get('company')
+        if me:
+            out.line(f'  company: {me["name"]} ({me["id"]})' if me.get('id') else
+                     f'  company: none ({me["state"]}); profiles: {", ".join(me["profiles"]) or "none"}', 'dim')
+            for item in me.get('rejected_overrides', []):
+                out.line(f'  ignored override: {item["source"]} ({item["problem"]})', 'yellow')
+            for item in me.get('rejected_secrets', []):
+                out.line(f'  ignored: {item}', 'yellow')
     out.heading('tools')
     out.table([(t['name'], t['status'], t['path'] or '') for t in report['tools']],
               ('tool', 'status', 'path'))
@@ -206,6 +263,8 @@ def _print_report(out, report):
                 f'{c["name"]}: {c["status"]}' + (f' ({c["client_email"]})' if c.get('client_email') else
                                                  f' (key {c["key_id"]})' if c.get('key_id') else '')
                 for c in f['credentials'])
+            if _LOCAL:
+                creds = _LOCAL.doctor_details(f, creds)
             if f.get('bundle_id'):
                 creds += f'; {f["bundle_id"]}' + (f', team {f["team_id"]}' if f.get('team_id') else '')
             rows.append((f['feature'], f['status'], creds or f['what']))

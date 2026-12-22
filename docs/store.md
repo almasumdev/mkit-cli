@@ -85,8 +85,8 @@ note is only its changes:
   at the last release describes that one.
 
 ```
-A new look for Circle, Crew, Ranks, My apps and You.
-Pick light, dark or your phone's theme on the You page.
+A new look for the Home, Lists and Settings pages.
+Pick light, dark or your phone's theme on the Settings page.
 Small fixes and polish throughout.
 ```
 
@@ -132,6 +132,33 @@ review. The output says "held: not sent for review". Open Play Console >
 Publishing overview and press Send changes for review when you are ready.
 To make it the default for an app, set `[play] hold_review = true` in
 mkit.toml.
+
+Play sometimes refuses to hold changes: it answers HTTP 400 "Changes are sent
+for review automatically. The query parameter changesNotSentForReview must not
+be set." mkit does not retry without the mark, because that would send the
+changes for review. It stops with "Play won't hold changes for this app right
+now; they would be sent for review straight away." (code `HOLD_REVIEW_REFUSED`,
+nothing is committed). Run without `--hold-review` when you are ready to send,
+or make the changes in Play Console.
+
+### Changes already in review
+
+`mkit promote`, `mkit deploy` and `mkit rollout` commit with
+`changesInReviewBehavior=ERROR_IF_IN_REVIEW`. When Play has changes in review
+(a declaration, for example) the commit stops with "Play has changes in review"
+(code `CHANGES_IN_REVIEW`, exit 5) and nothing is cancelled. Wait for the review
+to finish, or pass `--in-review cancel` to cancel those changes and send
+everything again. The default is `--in-review error`. `listing apply` keeps its
+own `--resubmit`.
+
+### Release notes on promote
+
+`mkit promote` copies the notes from the source track's release. A build
+uploaded by hand has none, so mkit warns "the promoted release has no release
+notes; pass --notes whatsnew". `mkit promote prod --notes whatsnew` sets them
+from the whatsnew files instead (`[store] whatsnew_dir`, the same files and
+locales `mkit deploy` sends, with the same style check as `mkit whatsnew
+check`). It applies to Play only.
 
 ## The app's own guide
 

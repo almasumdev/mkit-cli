@@ -11,7 +11,7 @@ import os
 import tempfile
 from datetime import datetime, timezone
 
-from .. import output, proc
+from .. import output, proc, safe_env
 from ..errors import MkitError, UsageError
 from ..toolchain import tool
 from . import auth
@@ -102,6 +102,13 @@ def update_doc_path(ctx):
     return ctx.project.get('firebase.update_doc', 'config/app')
 
 
+def validate_document_path(ctx):
+    path = update_doc_path(ctx)
+    parts = path.split('/') if isinstance(path, str) else []
+    if not parts or len(parts) % 2 or any(p in ('', '.', '..') for p in parts):
+        raise UsageError('firebase.update_doc needs a document path such as config/app', code='BAD_CONFIG')
+
+
 def publish_version(ctx, version_name, version_code):
     """The document the app reads to decide whether to offer an update."""
     path = update_doc_path(ctx)
@@ -113,7 +120,9 @@ def publish_version(ctx, version_name, version_code):
 
 def deploy_targets(ctx):
     custom = ctx.project.get('firebase.deploy')
-    if custom:
+    if custom is not None:
+        if not isinstance(custom, list) or not all(isinstance(t, str) and t for t in custom):
+            raise UsageError('firebase.deploy needs an array of targets', code='BAD_CONFIG')
         return list(custom)
     targets = []
     if (ctx.project.root / 'firestore.rules').is_file():
@@ -121,6 +130,52 @@ def deploy_targets(ctx):
     if (ctx.project.root / 'firestore.indexes.json').is_file():
         targets.append('firestore:indexes')
     return targets
+
+
+def _deployment_inputs(root, targets):
+    try:
+        config = json.loads((root / 'firebase.json').read_text(encoding='utf-8-sig'))
+    except (OSError, ValueError):
+        raise UsageError('Cannot read firebase.json as JSON', code='BAD_CONFIG') from None
+    for target in targets:
+        service, _, part = target.partition(':')
+        entries = config.get(service) if isinstance(config, dict) else None
+        if not isinstance(entries, list):
+            entries = [entries]
+        if not entries or not all(isinstance(entry, dict) for entry in entries):
+            raise UsageError(f'No {service} configuration for {target} in firebase.json', code='BAD_CONFIG')
+        if service == 'firestore' and part in ('rules', 'indexes'):
+            fields = [part]
+        else:
+            if part:
+                entries = [e for e in entries if part in (e.get('target'), e.get('database'))]
+            fields = [k for k in ('rules', 'indexes') if any(k in e for e in entries)]
+        if not fields:
+            raise UsageError(f'No rules or indexes for {target} in firebase.json', code='NO_RULES')
+        for entry in entries:
+            for field in fields:
+                name = entry.get(field)
+                if not isinstance(name, str) or not name or not (root / name).is_file():
+                    raise UsageError(f'firebase.json: missing {target} input {name or field}', code='NO_RULES')
+                if field == 'indexes':
+                    try:
+                        indexes = json.loads((root / name).read_text(encoding='utf-8-sig'))
+                        if not isinstance(indexes, dict):
+                            raise ValueError
+                    except (OSError, ValueError):
+                        raise UsageError(f'Invalid indexes JSON in {name}', code='BAD_CONFIG') from None
+
+
+def rules_preflight(ctx):
+    targets = deploy_targets(ctx)
+    if not targets:
+        raise UsageError('nothing to deploy: no firestore.rules or firestore.indexes.json',
+                         code='NO_RULES')
+    if not (ctx.project.root / 'firebase.json').is_file():
+        raise UsageError('firebase.json not found in the project root', code='NO_FIREBASE_JSON')
+    _deployment_inputs(ctx.project.root, targets)
+    project = project_id(ctx)
+    return project, targets
 
 
 def deploy_rules(ctx):
@@ -132,19 +187,13 @@ def deploy_rules(ctx):
     the app that needs them only widen what older clients may do, while an app
     that reaches users before its rules gets PERMISSION_DENIED.
     """
-    targets = deploy_targets(ctx)
-    if not targets:
-        raise UsageError('nothing to deploy: no firestore.rules or firestore.indexes.json',
-                         code='NO_RULES')
-    if not (ctx.project.root / 'firebase.json').is_file():
-        raise UsageError('firebase.json not found in the project root', code='NO_FIREBASE_JSON')
-    project = project_id(ctx)
+    project, targets = rules_preflight(ctx)
     info = ctx.secrets.json(auth.FIREBASE)
     fd, key_path = tempfile.mkstemp(prefix='mkit-sa-', suffix='.json')
     try:
         with os.fdopen(fd, 'w', encoding='utf-8') as f:
             json.dump(info, f)
-        env = dict(os.environ, GOOGLE_APPLICATION_CREDENTIALS=key_path)
+        env = safe_env.build_env(ctx, GOOGLE_APPLICATION_CREDENTIALS=key_path)
         env.pop('FIREBASE_TOKEN', None)
         # "Deploy complete!" is the CLI's own word that the rules and indexes are live. It
         # can still exit non-zero afterwards: on a success it posts a Google Analytics event

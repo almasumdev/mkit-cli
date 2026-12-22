@@ -293,12 +293,14 @@ Only one restart dialog is ever open. The download worker and a tap on the
 icon can both reach it in the same moment, so guard it with the app's own
 flag: in Flutter, `Get.isDialogOpen` does not see a plain `showDialog`.
 
+<!-- feature:ui.settings.update-row -->
 ### The update row
 
 Settings keeps its quiet version line at the very bottom ("v1.0.15"), always,
 with nothing else beside it. Only while a newer version exists does a row of
 its own appear, in the group with About; with no update, Settings looks as it
 always did.
+<!-- /feature:ui.settings.update-row -->
 
 ```text
 Support
@@ -308,7 +310,7 @@ Support
         Ready to download                                             while an
                                                                       update
 [icon]  Version 1.0.16                                       62%     exists
-        Downloading…                               ▓▓▓▓▓▓▓░░░░
+        Downloading…
 [icon]  Version 1.0.16                              [ ↻ Restart ]
         Restart to finish updating
 ...
@@ -319,7 +321,7 @@ Support
 |---|---|---|---|---|
 | No update (or not known) | no row | | | |
 | `NUDGE`, waiting | "Version {new}", with a small **New** tag | "Ready to download" | small solid **Update** pill | the same action as the app-bar icon |
-| Downloading | "Version {new}" | "Downloading…" | the percentage over a short bar; a spinner until Play gives sizes | says it is downloading, like the icon |
+| Downloading | "Version {new}" | "Downloading…" | the percentage alone; a small spinning ring until Play gives sizes | says it is downloading, like the icon |
 | Downloaded | "Version {new}" | "Restart to finish updating" | small solid **Restart** pill | opens the restart dialog |
 
 - The title names the version that is coming. When its number isn't known
@@ -340,8 +342,8 @@ with the other policy inputs, so the offline replay shows it too.
 
 **The download's progress.** Play reports it through the install state:
 `bytesDownloaded()` and `totalBytesToDownload()` while the status is
-`DOWNLOADING`. Show `floor(done / total * 100)%` and the bar; until the first
-report with a total above zero, show a spinner.
+`DOWNLOADING`. Show `floor(done / total * 100)%`; until the first report with
+a total above zero, show a small spinning ring in its place.
 
 - Native Kotlin/Java: register an `InstallStateUpdatedListener` on the app's
   `AppUpdateManager` for as long as the screen shows it, and unregister it

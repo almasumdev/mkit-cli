@@ -1,0 +1,95 @@
+package mkit.ui
+
+import androidx.compose.foundation.LocalIndication
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.indication
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
+import androidx.compose.foundation.layout.size
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+
+/*
+ * The kit's one tappable (docs/ui-guide: Touch 48, Ripple = the visible shape).
+ *  - the touch area is at least 48 x 48 dp, even when what you see is smaller;
+ *  - the press ripple is exactly the visible shape: same size, same corners;
+ *  - disabled means no tap and no ripple;
+ *  - a role and a label for screen readers.
+ *
+ * Two cases:
+ *  1. The touch area IS the shape (a row, a card, a pill that is 48dp tall): Modifier.tap.
+ *  2. The touch area is BIGGER than the shape (a 28dp circle, a bare icon): TapBox.
+ */
+
+/** The least a finger may be asked to hit. */
+val KitMinTouch: Dp = 48.dp
+
+/**
+ * A tap whose touch area is the visible [shape]. Clips first, so the press ripple is cut to the
+ * shape's corners, then clicks. Give it 48dp or more on both sides (a full-width row is fine).
+ * [label] is the screen-reader name when the content has no text of its own.
+ */
+fun Modifier.tap(
+    shape: Shape,
+    enabled: Boolean = true,
+    role: Role = Role.Button,
+    label: String? = null,
+    onClick: () -> Unit,
+): Modifier = this
+    .clip(shape)
+    .clickable(enabled = enabled, role = role, onClick = onClick)
+    .then(if (label != null) Modifier.semantics { contentDescription = label } else Modifier)
+
+/**
+ * A tap whose touch area is bigger than what you see. The touch box is [touch] square (never less
+ * than [visible]); the [visible] square of [shape] sits in its middle and is the only thing that
+ * draws the press ripple, from the same interaction source. Two TapBoxes side by side cannot
+ * overlap if each is sized to its half. [content] is drawn inside the visible shape.
+ */
+@Composable
+fun TapBox(
+    visible: Dp,
+    shape: Shape,
+    onClick: () -> Unit,
+    label: String?,
+    modifier: Modifier = Modifier,
+    touch: Dp = KitMinTouch,
+    enabled: Boolean = true,
+    role: Role = Role.Button,
+    content: @Composable BoxScope.() -> Unit,
+) {
+    val source = remember { MutableInteractionSource() }
+    val side = if (touch > visible) touch else visible
+    Box(
+        modifier = modifier
+            .size(side)
+            .clickable(
+                interactionSource = source,
+                indication = null,
+                enabled = enabled,
+                role = role,
+                onClick = onClick,
+            )
+            .then(if (label != null) Modifier.semantics { contentDescription = label } else Modifier),
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(visible)
+                .clip(shape)
+                .indication(source, if (enabled) LocalIndication.current else null),
+            contentAlignment = Alignment.Center,
+            content = content,
+        )
+    }
+}

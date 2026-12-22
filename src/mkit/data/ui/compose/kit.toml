@@ -1,0 +1,11 @@
+# The mkit UI kit for Jetpack Compose. `mkit ui sync` copies every .kt file in
+# this folder into an app. Run scripts/kit_history.py before editing a
+# shipped version. Bump the version whenever a kit file changes.
+version = "0.6.12"
+
+# The oldest toolchain the kit code must compile with.
+[floor]
+kotlin = "2.1.10"
+compose_bom = "2025.12.00"
+java = "1.8"
+min_sdk = 26

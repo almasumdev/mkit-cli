@@ -70,6 +70,7 @@ Three of those carry a rating; the fourth is the way to tell you something is
 wrong, and it is listed here because it sits in the same bank and gets
 forgotten otherwise. Nothing else in the app offers to rate.
 
+<!-- feature:ui.settings.feedback -->
 **The Settings row**, replacing any "Rate us" row:
 
 | | |
@@ -79,6 +80,7 @@ forgotten otherwise. Nothing else in the app offers to rate.
 | The stars | drawn **inside that sentence**, between "Rate us" and "on", in the app's gold, at the line's own size. Filled, and **not tappable** |
 | Tap | the whole row, one target → the Play listing |
 
+<!-- /feature:ui.settings.feedback -->
 The stars sit in the sentence rather than beside it. Off to one side they read
 as a control somebody is meant to press; in the line they read as the word they
 replace. They are a picture of what the row is for, the way an envelope beside

@@ -31,7 +31,7 @@ from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
-from .. import output, proc, toolchain
+from .. import output, proc, safe_env, toolchain
 from ..errors import Conflict, CredentialMissing, MkitError, NotFound, UsageError
 from . import auth
 
@@ -539,11 +539,30 @@ def reviews(client, limit=50):
     return rows
 
 
+OWN_REVIEW_SCAN = 2000     # how many of the app's newest reviews are searched for the one being answered
+
+
+def require_own_review(client, review_id):
+    """A review id belongs to no app in the API (a customer review has no app relationship), so the only
+    proof is that the app's own review list holds it. Under a company an id that is not found there is
+    refused: it may be another app's review on the same developer account."""
+    app = client.app()
+    data, _ = client.pages(f'/apps/{app["id"]}/customerReviews',
+                           {'sort': '-createdDate', 'fields[customerReviews]': 'rating', 'limit': 200},
+                           OWN_REVIEW_SCAN, 'App Store reviews')
+    if str(review_id) not in {r['id'] for r in data}:
+        raise NotFound(f'review {review_id} is not among the newest {OWN_REVIEW_SCAN} reviews of '
+                       f'{app.get("name") or "this app"}', code='REVIEW_NOT_THIS_APP',
+                       hint='Take the id from `mkit reviews list`. Nothing was posted.')
+
+
 def reply(client, review_id, text):
     """Answer a review in public. App Store Connect replaces an earlier answer."""
     if len(text) > REPLY_LIMIT:
         raise UsageError(f'reply is {len(text)} characters; the App Store allows {REPLY_LIMIT}',
                          code='REPLY_TOO_LONG')
+    if safe_env.bound(getattr(client.ctx, 'project', None)):
+        require_own_review(client, review_id)
     return client.create('customerReviewResponses', {'responseBody': text},
                          {'review': ('customerReviews', review_id)}, 'reply to the review')
 
@@ -607,7 +626,7 @@ def altool(ctx, action, ipa, build=None):
                 str(ipa), '--api-key', key['key_id'], '--api-issuer', key['issuer_id'],
                 '--p8-file-path', str(p8), '--output-format', 'json']
         try:
-            tail = proc.stream(argv, f'altool {action}', interesting=proc.never)
+            tail = proc.stream(argv, f'altool {action}', interesting=proc.never, env=safe_env.build_env(ctx))
         except proc.ToolFailed as failed:
             text = '\n'.join(failed.lines)
             messages = _altool_messages(text)
@@ -651,7 +670,7 @@ def export_ipa(ctx, kind):
                 '-allowProvisioningUpdates', '-authenticationKeyPath', str(p8),
                 '-authenticationKeyID', key['key_id'], '-authenticationKeyIssuerID', key['issuer_id']]
         try:
-            proc.stream(argv, 'xcodebuild -exportArchive', interesting=proc.never)
+            proc.stream(argv, 'xcodebuild -exportArchive', interesting=proc.never, env=safe_env.build_env(ctx))
         except proc.ToolFailed as failed:
             errors = list(dict.fromkeys(
                 re.sub(r'^error:\s*(exportArchive:?\s*)?', '', line).strip()

@@ -32,7 +32,9 @@ class _UploadReq:
 
 class FakePlay:
     def __init__(self, tracks=None, next_code=100, products=None, offers=None,
-                 refuse_active_offer_edits=False, manual_review=False):
+                 refuse_active_offer_edits=False, manual_review=False, in_review=False,
+                 refuse_hold=False, bundle_codes=None, generated=None, apks=None, countries=None,
+                 no_countries_commit=False):
         self.tracks_state = copy.deepcopy(tracks or {'internal': [], 'alpha': [], 'beta': [],
                                                       'production': []})
         self.money = FakeMonetization(products, offers, refuse_active_offer_edits)
@@ -44,6 +46,27 @@ class FakePlay:
         # Set to model an app with a rejected update or policy issue: Play
         # refuses to send an edit for review unless told not to.
         self.manual_review = manual_review
+        # Changes (a declaration, say) already in review: a commit that asks
+        # for ERROR_IF_IN_REVIEW is refused; one that sends no behaviour cancels them.
+        self.in_review = in_review
+        self.cancelled_reviews = 0
+        # Play refusing changesNotSentForReview on this app, as it does for an app
+        # that has nothing it would hold back.
+        self.refuse_hold = refuse_hold
+        self.commit_calls = 0
+        # Bundles already uploaded, as versionCodes.
+        self.bundle_codes = list(bundle_codes or [])
+        # generatedapks: versionCode -> the `generatedApks` list Play answers with, and
+        # downloadId -> the bytes of that APK. `downloads` records every download.
+        self.generated = copy.deepcopy(generated or {})
+        self.apks = dict(apks or {})
+        self.downloads = []
+        # edits.countryavailability.get: what the production track targets. The default is some countries.
+        self.countries = copy.deepcopy(countries if countries is not None
+                                       else {'countries': [{'countryCode': 'US'}], 'restOfWorld': True})
+        self.countries_reads = 0
+        # Play's 403 at commit for a production release while the track targets no countries.
+        self.no_countries_commit = no_countries_commit
 
     # client shape: svc.edits().tracks().get(...).execute()
     def edits(self):
@@ -78,9 +101,30 @@ class FakePlay:
             return {}
         return _Req(go)
 
+    def countryavailability(self):
+        outer = self
+
+        class C:
+            def get(self, packageName, editId, track):
+                def go():
+                    outer.countries_reads += 1
+                    return copy.deepcopy(outer.countries)
+                return _Req(go)
+        return C()
+
     def commit(self, packageName, editId, **kwargs):
         def go():
+            self.commit_calls += 1
+            if self.no_countries_commit and self.staged.get('production') != self.tracks_state.get('production'):
+                raise http_error(403, 'Release in track targeting no countries')
+            if self.refuse_hold and kwargs.get('changesNotSentForReview'):
+                raise http_error(400, 'Changes are sent for review automatically. The query '
+                                      'parameter changesNotSentForReview must not be set.')
             self._refuse_auto_review(kwargs)
+            if self.in_review:
+                if kwargs.get('changesInReviewBehavior') == 'ERROR_IF_IN_REVIEW':
+                    raise http_error(400, 'There are changes in review that this edit would cancel.')
+                self.cancelled_reviews += 1
             self.commit_kwargs = kwargs
             self.tracks_state = copy.deepcopy(self.staged)
             self.committed.append(copy.deepcopy(self.staged))
@@ -109,9 +153,34 @@ class FakePlay:
             def upload(self, packageName, editId, media_body):
                 def go():
                     outer.next_code += 1
+                    outer.bundle_codes.append(outer.next_code)
                     return {'versionCode': outer.next_code}
                 return _UploadReq(go)
+
+            def list(self, packageName, editId):
+                return _Req(lambda: {'bundles': [{'versionCode': c, 'sha256': 'x'}
+                                                 for c in outer.bundle_codes]})
         return B()
+
+    def generatedapks(self):
+        outer = self
+
+        class G:
+            def list(self, packageName, versionCode):
+                def go():
+                    if versionCode not in outer.generated:
+                        return {}
+                    return {'generatedApks': copy.deepcopy(outer.generated[versionCode])}
+                return _Req(go)
+
+            def download_media(self, packageName, versionCode, downloadId):
+                def go():
+                    if downloadId not in outer.apks:
+                        raise http_error(404, f'Download {downloadId} not found.')
+                    outer.downloads.append(downloadId)
+                    return outer.apks[downloadId]
+                return _Req(go)
+        return G()
 
     def deobfuscationfiles(self):
         class D:
@@ -204,6 +273,15 @@ class _Subscriptions:
                     for b in m.subs[productId]['basePlans']:
                         if b['basePlanId'] == basePlanId:
                             b['state'] = 'ACTIVE'
+                    return {}
+                return _Req(go)
+
+            def deactivate(self, packageName, productId, basePlanId, body):
+                def go():
+                    m.calls.append(('plan.deactivate', productId, basePlanId))
+                    for b in m.subs[productId]['basePlans']:
+                        if b['basePlanId'] == basePlanId:
+                            b['state'] = 'INACTIVE'
                     return {}
                 return _Req(go)
 
@@ -369,6 +447,7 @@ class _Offers:
                                               f"the specified regions version "
                                               f"{r['regionsVersion']['version']}.")
                 self._option(offer['productId'], offer['purchaseOptionId'])
+                self._check_amounts_off(offer)
                 key = (offer['productId'], offer['purchaseOptionId'], offer['offerId'])
                 old = self.m.offers.get(key)
                 if old is None:
@@ -386,6 +465,22 @@ class _Offers:
                 out.append(copy.deepcopy(new))
             return {'oneTimeProductOffers': out}
         return _Req(go)
+
+    def _check_amounts_off(self, offer):
+        """An absoluteDiscount is under the option's price in that region, in its currency."""
+        option = next(o for o in self.m.products[offer['productId']]['purchaseOptions']
+                      if o['purchaseOptionId'] == offer['purchaseOptionId'])
+        prices = {c['regionCode']: c.get('price') for c in option.get('regionalPricingAndAvailabilityConfigs', [])}
+
+        def value(m):
+            return int(m.get('units', 0)) * 10 ** 9 + m.get('nanos', 0)
+        for rc in offer.get('regionalPricingAndAvailabilityConfigs', []):
+            off, price = rc.get('absoluteDiscount'), prices.get(rc['regionCode'])
+            if off is None:
+                continue
+            if (price is None or price['currencyCode'] != off['currencyCode']
+                    or not 0 < value(off) < value(price)):
+                raise http_error(400, f"Invalid absolute discount in {rc['regionCode']}.")
 
     def batchUpdateStates(self, packageName, productId, purchaseOptionId, body):
         def go():

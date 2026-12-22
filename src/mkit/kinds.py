@@ -14,15 +14,34 @@ Files are read and written with newline='' so a bump changes the version and
 nothing else. (Reading in text mode turns CRLF into LF, and the whole file
 would go back out rewritten in the bump commit.)
 """
+import base64
+import contextlib
 import json
+import os
 import re
 import shutil
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
 from . import proc
 from .errors import MkitError, UsageError
 from .toolchain import gradlew, tool
+
+TEST_TASK = re.compile(r'test.*|connected.*Test|.*UnitTest')
+
+
+def is_test_task(task):
+    """A Gradle test task (test, testDebugUnitTest, connectedDebugAndroidTest),
+    named with or without its project path."""
+    return bool(TEST_TASK.fullmatch(task.rsplit(':', 1)[-1]))
+
+
+def defines_in_file():
+    """Windows starts flutter through flutter.bat, which cmd parses again: a value
+    with & | % or ^ splits or changes. A JSON file has no shell in between."""
+    return os.name == 'nt'
+
 
 LEVELS = ('major', 'minor', 'patch')
 
@@ -243,11 +262,23 @@ class Kind:
     def prepare(self, variant, env):
         """Anything that must run before Gradle for this variant."""
 
+    def gradle_args(self):
+        """Extra Gradle arguments for every build of this app."""
+        return []
+
+    def gradle_args_for(self, tasks):
+        """gradle_args for tasks a person names (`mkit gradle`): none when one of
+        them runs tests, which do not get build-time values (like `flutter test`)."""
+        return [] if any(is_test_task(t) for t in tasks) else self.gradle_args()
+
+    def pin_flutter_sdk_for_gradle(self):
+        """Before a bare Gradle run: only Flutter apps have an SDK to point it at."""
+
     def bundle(self, env):
         """Build every module's release bundle. Returns the modules built."""
         self.prepare('release', env)
         tasks = [f':{m.gradle}:bundleRelease' for m in self.modules()]
-        proc.stream([gradlew(self.android_dir), *tasks], 'gradlew ' + ' '.join(tasks),
+        proc.stream([gradlew(self.android_dir), *tasks, *self.gradle_args()], 'gradlew ' + ' '.join(tasks),
                     cwd=self.android_dir, env=env)
         return self.modules()
 
@@ -258,7 +289,7 @@ class Kind:
         """Build the phone APK for `variant`; return (applicationId, apk path)."""
         self.prepare(variant, env)
         task = f':{self.module}:assemble{variant.capitalize()}'
-        proc.stream([gradlew(self.android_dir), task], f'gradlew {task}',
+        proc.stream([gradlew(self.android_dir), task, *self.gradle_args()], f'gradlew {task}',
                     cwd=self.android_dir, env=env)
         directory = self.apk_dir(variant)
         meta_file = directory / 'output-metadata.json'
@@ -315,6 +346,80 @@ class Flutter(Kind):
 
     def apk_dir(self, variant):
         return self.root / 'build' / 'app' / 'outputs' / 'apk' / variant
+
+    def dart_defines(self):
+        """app.dart_defines: compile-time values every build gets, as
+        ["KEY=value", ...]. A table of strings, e.g.
+        dart_defines = { API_URL = "https://api.example.com" }."""
+        table = self.project.get('app.dart_defines')
+        if not table:
+            return []
+        if not isinstance(table, dict):
+            raise UsageError('app.dart_defines must be a table, e.g. { API_URL = "https://..." }',
+                             code='BAD_CONFIG')
+        defines = []
+        for key, value in table.items():
+            if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_.]*', str(key)) or isinstance(value, (dict, list)):
+                raise UsageError(f'app.dart_defines: "{key}" needs a plain name and a string, number or bool value',
+                                 code='BAD_CONFIG')
+            text = ('true' if value else 'false') if isinstance(value, bool) else str(value)
+            defines.append(f'{key}={text}')
+        return defines
+
+    def gradle_args(self):
+        """Gradle takes Flutter's defines as one property: each KEY=value
+        base64 encoded, joined by commas (flutter_tools encodeDartDefines)."""
+        defines = self.dart_defines()
+        if not defines:
+            return []
+        encoded = ','.join(base64.b64encode(d.encode('utf-8')).decode('ascii') for d in defines)
+        return [f'-Pdart-defines={encoded}']
+
+    @contextlib.contextmanager
+    def define_flags(self):
+        """The flutter arguments that carry app.dart_defines, for one command.
+        On Windows they go through a temporary --dart-define-from-file JSON file
+        (Flutter 3.7+), deleted afterwards; elsewhere plain --dart-define flags."""
+        defines = self.dart_defines()
+        if not defines:
+            yield []
+        elif not defines_in_file():
+            yield [f'--dart-define={d}' for d in defines]
+        else:
+            fd, name = tempfile.mkstemp(prefix='mkit-defines-', suffix='.json')
+            try:
+                with os.fdopen(fd, 'w', encoding='utf-8') as f:
+                    json.dump(dict(d.split('=', 1) for d in defines), f)
+                yield [f'--dart-define-from-file={name}']
+            finally:
+                Path(name).unlink(missing_ok=True)
+
+    def pin_flutter_sdk_for_gradle(self):
+        """`mkit gradle` runs Gradle without flutter in front of it, so android/
+        local.properties still names whatever SDK last wrote it. With flutter_sdk
+        pinned, point its flutter.sdk key (only that key) at the pinned SDK."""
+        from . import config
+        bin_dir = config.flutter_sdk_bin(self.project)
+        if bin_dir is None:
+            return
+        value = 'flutter.sdk=' + str(bin_dir.parent).replace('\\', '\\\\')
+        path = self.android_dir / 'local.properties'
+        raw = path.read_text(encoding='utf-8', newline='') if path.is_file() else ''
+        newline = '\r\n' if '\r\n' in raw else '\n'
+        lines = raw.split(newline) if raw else []
+        for i, line in enumerate(lines):
+            if re.match(r'\s*flutter\.sdk\s*[=:]', line):
+                if line == value:
+                    return
+                lines[i] = value
+                break
+        else:
+            if lines and lines[-1] == '':
+                lines.insert(len(lines) - 1, value)
+            else:
+                lines.append(value)
+                lines.append('')
+        path.write_text(newline.join(lines), encoding='utf-8', newline='')
 
     def prepare(self, variant, env):
         """`flutter build apk --<variant> --config-only` regenerates the plugin
@@ -426,8 +531,10 @@ class Flutter(Kind):
             old.unlink()
         shutil.rmtree(self.archive_path, ignore_errors=True)
         options = self.export_options()
-        proc.stream([tool('flutter'), 'build', 'ipa', '--release', f'--export-options-plist={options}'],
-                    'flutter build ipa', cwd=self.root, env=env)
+        with self.define_flags() as defines:
+            proc.stream([tool('flutter'), 'build', 'ipa', '--release', f'--export-options-plist={options}',
+                         *defines],
+                        'flutter build ipa', cwd=self.root, env=env)
         ipa = self.last_ipa()
         if ipa:
             return ipa
@@ -440,8 +547,10 @@ class Flutter(Kind):
         phone (release, which launches without a debugger attached)."""
         self.require_ios()
         flags = ['--simulator', '--debug'] if simulator else ['--release']
-        proc.stream([tool('flutter'), 'build', 'ios', *flags], 'flutter build ios ' + ' '.join(flags),
-                    cwd=self.root, env=env)
+        with self.define_flags() as defines:
+            proc.stream([tool('flutter'), 'build', 'ios', *flags, *defines],
+                        'flutter build ios ' + ' '.join(flags),
+                        cwd=self.root, env=env)
         app = self.root / 'build' / 'ios' / ('iphonesimulator' if simulator else 'iphoneos') / 'Runner.app'
         if not app.is_dir():
             raise MkitError(f'{app} was not built', code='NO_APP_BUNDLE')

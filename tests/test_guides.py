@@ -90,6 +90,25 @@ def test_guide_command_lists_and_renders(capsys, isolated, no_house):
     assert 'The <App> team at Acme' in env['result']['text']
 
 
+@pytest.mark.parametrize('preset', ['minimal-v1', 'full-v1'])
+def test_the_branch_rule_needs_no_feature(capsys, isolated, no_house, tmp_path, monkeypatch, preset):
+    root = tmp_path / 'bare'
+    root.mkdir()
+    (root / 'mkit.toml').write_text(f'requires = ">=0.9.0"\n[app]\nkind = "android"\n[use]\npreset = "{preset}"\n',
+                                    encoding='utf-8')
+    monkeypatch.chdir(root)
+    code, env = run(capsys, 'guide')
+    assert code == 0 and 'branches' in {g['name'] for g in env['result']['guides']}
+    code, env = run(capsys, 'guide', 'branches')
+    assert code == 0 and 'git merge --ff-only' in env['result']['text']
+
+    # The app's own addition is read without feature markers.
+    (root / 'docs' / 'guides').mkdir(parents=True)
+    (root / 'docs' / 'guides' / 'branches.md').write_text('A release branch too.\n', encoding='utf-8')
+    code, env = run(capsys, 'guide', 'branches')
+    assert code == 0 and env['result']['text'].rstrip().endswith('A release branch too.')
+
+
 def test_a_project_setting_beats_the_user_one(capsys, isolated, no_house, project, monkeypatch):
     user_config(isolated, '[studio]\nemail = "all@acme.dev"\n')
     with open(project / 'mkit.toml', 'a', encoding='utf-8') as f:
@@ -111,19 +130,35 @@ def test_the_wheel_packs_every_guide():
         assert f'"docs/{filename}" = "mkit/_guides/{filename}"' in text, filename
 
 
+def test_every_guide_is_a_file_in_the_source_tree():
+    """What `mkit guide <name>` reads: each GUIDES entry has its markdown file in docs/."""
+    from pathlib import Path
+    docs = Path(__file__).resolve().parents[1] / 'docs'
+    for name, (filename, _) in guides.GUIDES.items():
+        assert (docs / filename).is_file(), f'{name}: docs/{filename} is missing'
+        assert guides._locate(filename) is not None, name
+
+
+def test_the_ui_guide_is_the_ui_standard(no_house):
+    assert guides.GUIDES['ui'][0] == 'ui-standard.md'
+    text, _ = guides.render('ui')
+    assert '# The UI standard' in text and 'mkit.ui.KitRow' in text
+    assert '<!-- part:' not in text and '{{' not in text
+
+
 def test_an_app_adds_its_own_rules_last(capsys, isolated, project, monkeypatch, tmp_path):
     house = tmp_path / 'house'
     house.mkdir()
-    (house / 'app-ui.md').write_text('Studio look.\n', encoding='utf-8')
+    (house / 'ui-standard.md').write_text('Studio look.\n', encoding='utf-8')
     monkeypatch.setenv('MKIT_GUIDE_HOUSE_DIR', str(house))
     (project / 'docs' / 'guides').mkdir(parents=True)
-    (project / 'docs' / 'guides' / 'app-ui.md').write_text('Cards everywhere in {{app.name}}.\n',
+    (project / 'docs' / 'guides' / 'ui-standard.md').write_text('Cards everywhere in {{app.name}}.\n',
                                                            encoding='utf-8')
     monkeypatch.chdir(project)
     code, env = run(capsys, 'guide', 'ui')
     text = env['result']['text']
     assert code == 0 and env['result']['app'] and not env['result']['replaced']
-    assert '## Colours from one place' in text
+    assert '### Colours from one place' in text
     assert text.index('Studio look.') < text.index("## This app's own rules")
     assert text.rstrip().endswith('Cards everywhere in Demo.')
 
@@ -139,4 +174,36 @@ def test_an_app_can_replace_a_guide_outright(capsys, isolated, no_house, project
     assert code == 0 and env['result']['replaced']
     assert env['result']['text'].strip() == '# Our About page\n\nOne line.'
     code, env = run(capsys, 'guide', 'ui')
-    assert env['result']['app'] is None and '## Colours from one place' in env['result']['text']
+    assert env['result']['app'] is None and '### Colours from one place' in env['result']['text']
+
+
+def test_every_house_section_names_a_real_feature():
+    """A house guide is scoped like the public ones: marked, balanced and pointing at the catalog."""
+    import re
+    from mkit import catalog
+    house = guides._ENGINE.parents[1] / 'docs' / 'house'
+    for path in sorted(house.glob('*.md')):
+        text = path.read_text(encoding='utf-8')
+        found = re.findall(r'^<!-- (/?)feature:([a-z0-9.-]+) -->$', text, re.M)
+        assert found, f'{path.name} has no feature markers'
+        assert {key for _, key in found} <= set(catalog.CATALOG), path.name
+        guides._filter(text, None)      # balanced
+
+
+def test_the_ui_guide_takes_only_the_settings_excerpt_of_a_related_house_guide(capsys, tmp_path, monkeypatch):
+    house = tmp_path / 'house'
+    house.mkdir()
+    (house / 'in-app-review.md').write_text(
+        '<!-- feature:inapp.review -->\nWHOLE REVIEW RULES\n<!-- /feature:inapp.review -->\n'
+        '<!-- feature:ui.settings.feedback -->\nSETTINGS ROW RULE\n<!-- /feature:ui.settings.feedback -->\n',
+        encoding='utf-8')
+    monkeypatch.setenv('MKIT_GUIDE_HOUSE_DIR', str(house))
+    root = tmp_path / 'app'
+    root.mkdir()
+    (root / 'mkit.toml').write_text('requires=">=0.9.0"\n[app]\nkind="android"\n[use]\npreset="full-v1"\n',
+                                    encoding='utf-8')
+    code, env = run(capsys, '--project', str(root), 'guide', 'ui')
+    assert code == 0 and 'SETTINGS ROW RULE' in env['result']['text']
+    assert 'WHOLE REVIEW RULES' not in env['result']['text']
+    code, env = run(capsys, '--project', str(root), 'guide', 'review')
+    assert 'WHOLE REVIEW RULES' in env['result']['text'] and 'SETTINGS ROW RULE' in env['result']['text']

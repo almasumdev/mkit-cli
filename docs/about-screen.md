@@ -6,6 +6,10 @@ order, what each says and does, and what it must never claim. **Only the theme
 changes between apps** — colours, type, and the app's own row and button
 components.
 
+This guide is the words and the behaviour. The layout (spacing, sizes, marks,
+what is centred and what is not) is the About section of the UI standard,
+`mkit guide ui`, and for a Compose app it is code: `mkit.ui.AboutScreen`.
+
 Read it with `mkit guide about`. Your studio's details are filled in from
 `[studio]`, and which parts you use and what they say from `[about]` — in
 `~/.mkit/config.toml` for every app, or an app's own `mkit.toml` to differ.
@@ -54,18 +58,15 @@ nothing is reordered.
 | 8 | **More apps** | a heading, one line, one Play button → the developer page | <!-- part:more_apps -->
 | 9 | **Footer** | Privacy · Terms, then `© <year> {{studio.name}}` | <!-- part:footer -->
 
-The first four are one block, centred. The middle parts are banks, each with a
-heading and left-aligned text. The footer is centred and quiet. That single
-change of alignment is what tells the eye where the reading starts.
+An app with something of its own to show here, that no other app has, gets one block
+for it, between the rating and the maker: a heading like the rating's, one line
+that says what is there, and the control. Most apps have none. What it holds is
+written in the app's own guide (`docs/guides/about-screen.md`). Compose: the
+`extra` slot of `mkit.ui.AboutScreen`.
 
-**No cards.** Not for the rating, not for the maker, not for the Play button —
-even in an app whose other screens are made of cards. Groups are made by space
-alone: a heading sits close to what it names and far from what it does not, and
-that asymmetry is the whole of the grouping. Roughly 10dp under a heading
-against 26dp under a bank; wider — about 34dp — above the first bank and below
-the last, where the page changes subject rather than section. An About page is
-a few short things in a column, and a container round each is how it turns into
-a filing cabinet.
+Every part is drawn as the UI standard says (`mkit guide ui`, About): the first
+four are one centred block, the middle parts are left-aligned, the footer is
+centred and quiet, and there are no cards, only space. Compose: `mkit.ui.AboutScreen`.
 
 ## The words
 
@@ -113,21 +114,10 @@ app's.
 
 ## The marks
 
-One shape per job, at one weight. Take them from the app's own outline icon set.
-
-| Where | Mark |
-|---|---|
-| A row that navigates | chevron pointing forward |
-| Email button | envelope | <!-- part:ask -->
-| Website button | globe | <!-- part:ask -->
-| Google Play button | Google Play's own four-colour mark, from Google's brand resources — never redrawn | <!-- part:more_apps -->
-| Rating | five hollow stars | <!-- part:rating -->
-
-Outline weight throughout, one family throughout. A filled glyph beside a hollow
-one is the fastest way to make a page look assembled from whatever was to hand.
-The Play mark is the single exception to the app's palette and is **never
-tinted**: it is a trademark, and an icon slot that paints its content with the
-surface's colour would flatten all four of its colours into one.
+Which shape marks which control (chevron, envelope, globe, hollow stars, the
+Google Play mark and its never-tinted rule) is in the About tables of the UI
+standard (`mkit guide ui`), and `mkit.ui.AboutScreen` draws them. One family,
+one weight; the Play mark is the single exception to the app's palette.
 
 ## What changes per app
 

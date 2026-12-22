@@ -16,7 +16,7 @@ import sys
 import traceback
 from dataclasses import dataclass, field
 
-from . import __version__, config, output
+from . import __version__, company, config, output
 from .errors import FAILED, INTERRUPTED, MkitError, UsageError
 from .registry import GROUPS, REGISTRY
 from .secrets import Secrets
@@ -69,6 +69,17 @@ def _global_flags(parser, suppress):
     g.add_argument('--no-color', action='store_true', default=flag_default)
 
 
+class _Many(argparse.Action):
+    """--select a b, --select a,b and --select a --select b all give one flat list."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        found = list(getattr(namespace, self.dest, None) or [])
+        given = [part.strip() for value in values for part in value.split(',') if part.strip()]
+        if not given:
+            raise argparse.ArgumentError(self, 'needs at least one ID, not an empty value')
+        setattr(namespace, self.dest, found + given)
+
+
 def _add_args(parser, cmd):
     for a in cmd.args:
         if a.kind == 'positional':
@@ -94,6 +105,8 @@ def _add_args(parser, cmd):
                 kwargs['choices'] = a.choices
             if a.nargs:
                 kwargs['nargs'] = a.nargs
+            if a.csv:
+                kwargs['action'] = _Many
             parser.add_argument(*flags, **kwargs)
 
 
@@ -145,16 +158,25 @@ def main(argv=None):
     ctx = Context(out=out, command=name, yes=args.yes, confirm=args.confirm,
                   dry_run=args.dry_run, strict=args.strict, hold_review=args.hold_review)
     try:
-        if cmd.needs_project or args.project:
-            ctx.project = config.load(project=args.project)
+        if name.startswith('self '):
+            ctx.project = None
+        elif cmd.needs_project or args.project:
+            ctx.project = config.load(project=args.project, lenient_company=name.startswith('company '))
         else:
             try:
-                ctx.project = config.load()
-            except MkitError:
-                ctx.project = None
-        ctx.secrets = Secrets(ctx.project.root if ctx.project else None)
-        for feature in cmd.needs:
-            ctx.require(feature)
+                ctx.project = config.load(lenient_company=name.startswith('company '))
+            except MkitError as error:
+                if error.code != 'NO_PROJECT':
+                    raise
+        # A machine with company profiles: no identity, account, key, store or
+        # release command runs for an app that names no company.
+        company.gate(ctx.project, name, args)
+        out.company = company.info(ctx.project)
+        if ctx.project and ctx.project.has('use'):
+            ctx.project.selection.check_command(name, args)
+        else:
+            for feature in cmd.needs:
+                ctx.require(feature)
         if ctx.dry_run and cmd.risk in ('write', 'publish') and not cmd.dry_run:
             # A dry run that quietly does the real thing is worse than none.
             # read and plan commands change nothing, so the flag is harmless there.
@@ -162,6 +184,14 @@ def main(argv=None):
                              'the change for real. Nothing was done.',
                              hint=f'Run `mkit {name}` without --dry-run when you mean it.',
                              code='NO_DRY_RUN')
+        if cmd.risk in ('write', 'publish') and out.company and not name.startswith(('company ', 'self ')):
+            out.line(company.header(ctx.project), 'bold')
+        if name != 'features' and not name.startswith(('use ', 'self ')):
+            ctx.secrets = Secrets(ctx.project.root if ctx.project else None,
+                                  company=ctx.project.company if ctx.project else None,
+                                  locked=company.state_of(ctx.project) in ('unbound', 'unknown'))
+        if not company.is_open(name, args):
+            company.preflight(ctx)
         data = cmd.handler(ctx, args)
         out.result(name, data if data is not None else {}, ctx.exit_code)
         return ctx.exit_code

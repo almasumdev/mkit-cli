@@ -13,13 +13,13 @@ left alone unless --force is given.
 import re
 from pathlib import Path
 
-from .. import __version__
+from .. import __version__, catalog, company, config, setup
 from ..errors import UsageError
 from ..registry import Arg, command
 
 # No < > | & here: the text is echoed by cmd.exe, which reads those as redirects.
 # The engine that writes a new mkit.toml is the oldest one known to read it.
-REQUIRES = '.'.join(__version__.split('.')[:2])
+REQUIRES = __version__
 
 INSTALL_HINT = 'Install it with: uv tool install mkit-cli  (or pipx install mkit-cli)'
 
@@ -99,8 +99,11 @@ kind     = "{kind}"            # flutter | android | android-wear
 package  = "{package}"
 activity = ".MainActivity"
 
-# A table switches a feature on. Leave one out and every step that uses it is
-# skipped quietly, because this app does not use it.
+[use]
+catalog = {catalog.REVISION}
+preset = "minimal-v1"
+
+# Choose features with mkit use apply. Configure selected features below.
 
 # [play]
 # internal_testing_url = ""
@@ -175,6 +178,7 @@ def _ensure_gitignored(root, entry='.env', dry_run=False):
          needs_project=False,
          args=(Arg('path', 'app folder (default: current folder)', kind='positional', nargs='?'),
                Arg('kind', 'override the detected kind', choices=('flutter', 'android', 'android-wear')),
+               Arg('preset', 'start with a named preset or full'),
                Arg('package', 'override the detected package id'),
                Arg('name', 'override the detected app name'),
                Arg('force', 'overwrite existing mkit.toml and launchers', kind='flag')),
@@ -195,6 +199,13 @@ def init(ctx, args):
     written, kept = [], []
     files = {'mkit.toml': render_toml(name, kind, package or ''), 'mkit.bat': BAT, 'mkit.ps1': PS1,
              'mkit.sh': SH}
+    if args.preset:
+        import tomllib
+        from ..features import Selection
+        old = tomllib.loads(files['mkit.toml'])
+        use = dict(old['use'], preset=setup.preset_name(args.preset))
+        Selection(config.Project(root, dict(old, use=use)))
+        files['mkit.toml'] = setup.render(files['mkit.toml'], old, use)
     # The .env is the step everybody gets stuck on: which keys, in what format,
     # from where. A commented skeleton answers all three in the folder where it
     # is needed. It is never replaced, not even with --force: that file holds
@@ -225,5 +236,13 @@ def init(ctx, args):
             out.line(f'  kept  {f} (exists; --force to replace)', 'dim')
         out.line()
         out.line('Next: add secrets to .env, switch features on in mkit.toml, then `mkit doctor`.')
-    return {'root': str(root), 'kind': kind, 'package': package, 'name': name,
-            'written': written, 'kept': kept}
+    result = {'root': str(root), 'kind': kind, 'package': package, 'name': name,
+              'written': written, 'kept': kept}
+    if company.profiles_exist():
+        # Ask the owner which one; never pick it from another app.
+        result['company'] = {'needed': True, 'companies': company.list_ids(),
+                             'next': 'mkit company bind <id>, or mkit use apply --company <id>'}
+        if not out.json:
+            out.line('This machine has company profiles (' + ', '.join(company.list_ids()) + '). Ask the owner '
+                     'which one this app belongs to, then run `mkit company bind <id>`.', 'yellow')
+    return result

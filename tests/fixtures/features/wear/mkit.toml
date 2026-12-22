@@ -1,0 +1,5 @@
+requires = ">=0.1"
+[app]
+kind = "android-wear"
+package = "com.example.app"
+[play]

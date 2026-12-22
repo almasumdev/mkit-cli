@@ -24,3 +24,24 @@ def project(tmp_path):
         'package = "com.example.demo"\n[play]\n[firebase]\nrules = true\n',
         encoding='utf-8')
     return root
+
+
+@pytest.fixture(scope='session')
+def test_account():
+    """An ephemeral signer for offline Google credential construction."""
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    return {'client_email': 'test@example.invalid', 'project_id': 'demo',
+            'token_uri': 'https://example.invalid/token',
+            'private_key': key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                             serialization.NoEncryption()).decode()}
+
+
+@pytest.fixture
+def play_signer(monkeypatch, test_account):
+    from mkit import cli
+    from mkit.cloud import auth
+    original = cli.Secrets.json
+    monkeypatch.setattr(cli.Secrets, 'json', lambda self, key:
+                        test_account if key == auth.PLAY else original(self, key))

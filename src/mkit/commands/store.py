@@ -104,7 +104,8 @@ def listing_apply(ctx, args):
         store.apply(edit, {**result, 'text': []}, workers, on_image=progress)
         out.done()
         out.step('Validate and commit')
-        edit.finish(ctx.dry_run, in_review='resubmit' if args.resubmit else 'error')
+        edit.finish(ctx.dry_run, in_review='resubmit' if args.resubmit else 'error',
+                    cancel_flag='--resubmit')
         out.done()
     if not ctx.out.json:
         if ctx.dry_run:
@@ -150,9 +151,11 @@ def whatsnew_check(ctx, args):
         configured = {loc for t in store.locales(ctx.project).values() for loc in t}
     have = {n['language'] for n in notes}
     missing = sorted(configured - have)
-    style = {n['language']: why for n in notes if (why := play.note_problems(n['text']))}
+    style = {}
+    if ctx.project.allows('release.checks.note-style'):
+        style = {n['language']: why for n in notes if (why := play.note_problems(n['text']))}
     repo = Repo(ctx.project.root)
-    last = repo.last_release() if notes and repo.is_repo() else ''
+    last = repo.last_release() if ctx.project.allows('release.checks.notes-changed') and notes and repo.is_repo() else ''
     unchanged = bool(last) and not repo.changed_since(last, ctx.project.path('store.whatsnew_dir'))
     if not ctx.out.json:
         for n in notes:

@@ -12,12 +12,14 @@ step. The command is split like a shell would, but runs without a shell.
 import os
 import shlex
 
-from . import proc
+from . import proc, safe_env
 
 POINTS = ('pre_deploy', 'post_build', 'post_deploy', 'post_promote')
 
 
 def get(ctx, point):
+    if not ctx.project.allows('release.hooks'):
+        return None
     return ctx.project.section('hooks').get(point)
 
 
@@ -26,7 +28,8 @@ def run(ctx, point, **env_values):
     if not command:
         return None
     argv = shlex.split(command, posix=os.name != 'nt')
-    env = dict(os.environ, MKIT_DRY_RUN='1' if ctx.dry_run else '0',
-               **{f'MKIT_{k.upper()}': str(v) for k, v in env_values.items()})
+    # With company profiles on the machine the hook gets no credential from the shell.
+    env = safe_env.build_env(ctx, MKIT_DRY_RUN='1' if ctx.dry_run else '0',
+                             **{f'MKIT_{k.upper()}': str(v) for k, v in env_values.items()})
     proc.stream(argv, f'hook {point}', lambda line: bool(line.strip()), cwd=ctx.project.root, env=env)
     return command

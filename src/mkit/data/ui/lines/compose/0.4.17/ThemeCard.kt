@@ -1,0 +1,487 @@
+package mkit.ui
+
+import androidx.compose.foundation.LocalIndication
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.indication
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.colorspace.ColorSpaces
+import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlin.math.atan2
+
+/** The three theme choices. [System] follows the phone. */
+enum class ThemeMode { System, Light, Dark }
+
+/**
+ * One colour in the card's optional colour row. [locked] shows the Pro crown on it; the tap still
+ * reports it (a locked colour is tried on until the user leaves). [label] is the screen-reader name.
+ *
+ * [ground] is the colour's own page in the theme on screen. With it the swatch is Sample's: that
+ * ground as the 32 disc with a 1 edge and [color] as a 16 dot on it, the way the colour's buttons sit on
+ * its pages, ticked when chosen. A locked one keeps that look with a 10 white crown in the middle of the
+ * dot. Null keeps one 32 dot of [color].
+ */
+@Immutable
+data class Swatch(
+    val color: Color,
+    val locked: Boolean,
+    val label: String = "",
+    val ground: Color? = null,
+)
+
+/** The card's words. [title] is the optional "Theme" line above the pictures. */
+@Immutable
+data class ThemeLabels(
+    val system: String,
+    val light: String,
+    val dark: String,
+    val title: String? = null,
+)
+
+/**
+ * The theme card (docs/ui-guide, "Theme and language"): first in Appearance, three choices (System,
+ * Light, Dark) under its [ThemeLabels.title], each a small picture of the app 80 high with corner 10
+ * and its label. The chosen picture has a ring (2, primary, corner 14) round the picture only, never
+ * the label, and a 20 tick disc on its corner. The tap is the picture and its label together (48 or
+ * more), and its ripple is the ring's shape. The ring is there, see-through, when not chosen, so
+ * nothing moves when one is picked. A tap switches at once.
+ *
+ * [swatches] adds the colour row under a 1 divider: the swatches at 32 (48 to tap), the chosen one
+ * with an ink ring, locked ones with the Pro crown in the middle. Without it there is no row.
+ *
+ * The pictures use the app's own colours: [light] and [dark] are the two [KitColors] sets. When one is
+ * left out it is the current [Kit.colors] if the theme matches, otherwise derived from them with the
+ * page rule ([KitSurfaces]) and the same primary, so pass both when the dark primary differs.
+ */
+@Composable
+fun ThemeCard(
+    mode: ThemeMode,
+    onMode: (ThemeMode) -> Unit,
+    labels: ThemeLabels,
+    modifier: Modifier = Modifier,
+    swatches: List<Swatch>? = null,
+    chosenSwatch: Int = 0,
+    onSwatch: (Int) -> Unit = {},
+    light: KitColors? = null,
+    dark: KitColors? = null,
+) {
+    val c = Kit.colors
+    val lightColors = light ?: remember(c) { if (!c.dark) c else c.counterpart() }
+    val darkColors = dark ?: remember(c) { if (c.dark) c else c.counterpart() }
+    val shape = RoundedCornerShape(16.dp)
+    Column(
+        modifier
+            .fillMaxWidth()
+            .background(c.card, shape)
+            .border(1.dp, c.edge, shape)
+            .padding(14.dp),
+    ) {
+        labels.title?.let {
+            Text(
+                text = it,
+                style = Kit.type.title.copy(lineHeight = 20.sp).kitText(),
+                color = c.ink,
+                modifier = Modifier.padding(bottom = 12.dp),
+            )
+        }
+        ThemeOptions(mode, onMode, labels, lightColors, darkColors)
+        if (swatches != null) {
+            Spacer(Modifier.height(14.dp))
+            Box(Modifier.fillMaxWidth().height(1.dp).background(c.edge))
+            Spacer(Modifier.height(12.dp))
+            Row(
+                Modifier.fillMaxWidth().bleed(horizontal = 2.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                swatches.forEachIndexed { i, s ->
+                    SwatchButton(s, selected = i == chosenSwatch, onClick = { onSwatch(i) })
+                }
+            }
+        }
+    }
+}
+
+/** How the three options sit: side by side, one row each (picture, then label), or one row each with the label under a wide picture. */
+private enum class OptionsLayout { Columns, Rows, Wide }
+
+private val OptionGap = 10.dp
+private val RowPicture = 96.dp
+private val RowLabelGap = 14.dp
+
+/**
+ * The three options. They sit side by side while the longest word of every label fits one column. If
+ * one does not (big text, a long translation), all three change together: one row each, the picture
+ * at the start and the label beside it; and if the label still does not fit there, the picture takes
+ * the full width with the label under it. Decided by measuring the card's width once, so the options
+ * never differ from each other.
+ */
+@Composable
+private fun ThemeOptions(
+    mode: ThemeMode,
+    onMode: (ThemeMode) -> Unit,
+    labels: ThemeLabels,
+    light: KitColors,
+    dark: KitColors,
+) {
+    val measurer = rememberTextMeasurer()
+    val density = LocalDensity.current
+    val style = labelStyle()
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val layout = with(density) {
+            val widest = measurer.widestWord(listOf(labels.system, labels.light, labels.dark), style)
+            val total = constraints.maxWidth
+            val column = (total - 2 * OptionGap.roundToPx()) / 3
+            val beside = total - RowPicture.roundToPx() - RowLabelGap.roundToPx()
+            when {
+                widest <= column -> OptionsLayout.Columns
+                widest <= beside -> OptionsLayout.Rows
+                else -> OptionsLayout.Wide
+            }
+        }
+        val options = listOf(
+            Triple(ThemeMode.System, labels.system, mode == ThemeMode.System),
+            Triple(ThemeMode.Light, labels.light, mode == ThemeMode.Light),
+            Triple(ThemeMode.Dark, labels.dark, mode == ThemeMode.Dark),
+        )
+        if (layout == OptionsLayout.Columns) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(OptionGap)) {
+                options.forEach { (m, text, chosen) ->
+                    ThemeOption(m, text, chosen, { onMode(m) }, light, dark, layout, Modifier.weight(1f))
+                }
+            }
+        } else {
+            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                options.forEach { (m, text, chosen) ->
+                    ThemeOption(m, text, chosen, { onMode(m) }, light, dark, layout, Modifier.fillMaxWidth())
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun labelStyle(): TextStyle =
+    Kit.type.subtitle.copy(fontWeight = FontWeight.Medium).kitText()
+
+/**
+ * One choice: the ringed picture with its label beside or under it. The whole choice, picture and
+ * label, is one tap of 48 or more; only the ring is drawn and only the ring's shape shows the press.
+ * The 2 ring is always there, see-through when not chosen, so choosing never moves anything.
+ */
+@Composable
+private fun ThemeOption(
+    option: ThemeMode,
+    label: String,
+    chosen: Boolean,
+    onClick: () -> Unit,
+    light: KitColors,
+    dark: KitColors,
+    layout: OptionsLayout,
+    modifier: Modifier,
+) {
+    val c = Kit.colors
+    val source = remember { MutableInteractionSource() }
+    // The touch is the whole choice; the press shows only on the ring ([RingedPicture]).
+    val tile = modifier
+        .heightIn(min = KitMinTouch)
+        .clickable(interactionSource = source, indication = null, role = Role.RadioButton, onClick = onClick)
+        .semantics(mergeDescendants = true) { selected = chosen }
+    if (layout == OptionsLayout.Rows) {
+        Row(tile, horizontalArrangement = Arrangement.spacedBy(RowLabelGap), verticalAlignment = Alignment.CenterVertically) {
+            RingedPicture(option, chosen, source, light, dark, Modifier.width(RowPicture))
+            Text(
+                text = label,
+                style = labelStyle().copy(textAlign = TextAlign.Start),
+                color = c.ink,
+                modifier = Modifier.weight(1f),
+            )
+        }
+    } else {
+        Column(tile.padding(bottom = 4.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            RingedPicture(option, chosen, source, light, dark, Modifier.fillMaxWidth())
+            Text(
+                text = label,
+                style = labelStyle().copy(textAlign = TextAlign.Center),
+                color = c.ink,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+    }
+}
+
+/**
+ * The picture in its ring: a 2 ring, a 2 gap, then the corner 10 picture. The corners nest (10, then
+ * 12 inside the ring and 14 outside it), and nothing here is clipped, so the ring's edges are drawn
+ * once, clean, on every picture. The press ripple and the tick disc sit on the ring. A new choice
+ * shows at once, in the same frame as the rest of the theme.
+ */
+@Composable
+private fun RingedPicture(
+    option: ThemeMode,
+    chosen: Boolean,
+    source: MutableInteractionSource,
+    light: KitColors,
+    dark: KitColors,
+    modifier: Modifier,
+) {
+    val c = Kit.colors
+    val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+    Box(modifier) {
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .border(OptionRing, if (chosen) c.primary else Color.Transparent, RingShape)
+                .padding(OptionRing + RingGap),
+        ) {
+            ThemePicture(option, light, dark)
+        }
+        // The press ripple is the ring's own shape.
+        Box(Modifier.matchParentSize().clip(RingShape).indication(source, LocalIndication.current))
+        if (chosen) {
+            Box(
+                Modifier
+                    .align(Alignment.TopEnd)
+                    .offset { IntOffset(x = (if (rtl) -7 else 7).dp.roundToPx(), y = (-7).dp.roundToPx()) }
+                    .size(20.dp)
+                    // The 2 ring in the card colour that cuts the disc out of the ring.
+                    .drawBehind { drawCircle(c.card, radius = 12.dp.toPx()) }
+                    .background(c.primary, CircleShape),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(KitIcons.check, contentDescription = null, modifier = Modifier.size(14.dp), tint = c.onPrimary)
+            }
+        }
+    }
+}
+
+private val PictureCorner = 10.dp
+private val PictureEdge = 1.dp
+private val OptionRing = 2.dp
+private val RingGap = 2.dp
+
+/** The chosen ring's outer edge, and the press ripple: the picture's 10 plus the gap and the ring. */
+private val RingShape = RoundedCornerShape(PictureCorner + RingGap + OptionRing)
+
+/**
+ * The 80 high picture: the light screen, the dark one, or the two split down the middle. Its 1 edge
+ * line is drawn over the fill, and the fill is cut half a line inside it, so a dark fill never leaks
+ * past the line's soft outer edge at the corners.
+ */
+@Composable
+private fun ThemePicture(option: ThemeMode, light: KitColors, dark: KitColors) {
+    val c = Kit.colors
+    Box(
+        Modifier
+            .fillMaxWidth()
+            .height(80.dp)
+            .border(PictureEdge, c.edge, RoundedCornerShape(PictureCorner)),
+    ) {
+        Box(
+            Modifier
+                .matchParentSize()
+                .padding(PictureEdge / 2)
+                .clip(RoundedCornerShape(PictureCorner - PictureEdge / 2)),
+        ) {
+            when (option) {
+                ThemeMode.Light -> MiniScreen(light)
+                ThemeMode.Dark -> MiniScreen(dark)
+                ThemeMode.System -> {
+                    MiniScreen(light)
+                    Box(
+                        Modifier
+                            .matchParentSize()
+                            .drawWithContent { clipRect(left = size.width / 2f) { this@drawWithContent.drawContent() } },
+                    ) { MiniScreen(dark) }
+                }
+            }
+        }
+    }
+}
+
+/** A tiny app screen in [k]'s colours: a title bar, two cards and a button. */
+@Composable
+private fun MiniScreen(k: KitColors) {
+    Column(
+        Modifier
+            .fillMaxSize()
+            .background(k.page)
+            .padding(horizontal = 8.dp, vertical = 9.dp),
+        verticalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        Box(
+            Modifier
+                .fillMaxWidth(0.56f)
+                .height(5.dp)
+                .clip(RoundedCornerShape(3.dp))
+                .background(k.ink.copy(alpha = 0.55f)),
+        )
+        repeat(2) {
+            val card = RoundedCornerShape(5.dp)
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .height(15.dp)
+                    .background(k.card, card)
+                    .border(1.dp, k.edge, card),
+            )
+        }
+        Spacer(Modifier.weight(1f))
+        Box(
+            Modifier
+                .fillMaxWidth(0.44f)
+                .height(10.dp)
+                .clip(RoundedCornerShape(5.dp))
+                .background(k.primary),
+        )
+    }
+}
+
+/**
+ * A 32 colour disc in a 48 touch box; the chosen one has a 2 gap and a 2 ink ring. With a ground
+ * ([Swatch.ground]) it is Sample's swatch: the ground disc with a 1 edge and the colour a 16 dot on
+ * it, a 10 tick in the dot when chosen. Locked, a 10 white crown sits in the middle of the dot instead of
+ * on the corner (the dot's colour shows round it); without a ground, the 13 gold one on its corner badge.
+ */
+@Composable
+private fun SwatchButton(swatch: Swatch, selected: Boolean, onClick: () -> Unit) {
+    val c = Kit.colors
+    val ground = swatch.ground
+    Box(
+        Modifier
+            .size(48.dp)
+            .drawBehind {
+                if (selected) {
+                    drawCircle(c.ink, radius = 20.dp.toPx())
+                    drawCircle(c.card, radius = 18.dp.toPx())
+                }
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        TapBox(
+            visible = 32.dp,
+            shape = CircleShape,
+            onClick = onClick,
+            label = swatch.label.ifEmpty { null },
+            role = Role.RadioButton,
+        ) {
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .background(ground ?: swatch.color)
+                    .border(1.dp, if (ground != null) c.edge else Color.Black.copy(alpha = 0.08f), CircleShape),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (ground != null) {
+                    Box(
+                        Modifier.size(SwatchDot).background(swatch.color, CircleShape),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        if (swatch.locked) {
+                            // Its weight sits low (the band), so it is lifted a touch to look centred.
+                            Icon(
+                                KitIcons.crown,
+                                contentDescription = null,
+                                modifier = Modifier.offset(y = (-0.5).dp).size(SwatchDotCrown),
+                                tint = Color.White,
+                            )
+                        } else if (selected) {
+                            // On a dark theme's light dot, the ground's colour; by day white.
+                            Icon(KitIcons.check, contentDescription = null, modifier = Modifier.size(10.dp), tint = if (c.dark) ground else Color.White)
+                        }
+                    }
+                }
+            }
+        }
+        if (swatch.locked && ground == null) {
+            // Bottom end corner of the dot, 3 outside it.
+            Box(
+                Modifier
+                    .offset(x = 10.dp, y = 10.dp)
+                    .size(18.dp)
+                    .background(c.card, CircleShape),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(KitIcons.crown, contentDescription = null, modifier = Modifier.size(SwatchCrown), tint = ProGold.Gold2)
+            }
+        }
+    }
+}
+
+/** The colour's dot on its ground, as its buttons sit on its pages. */
+private val SwatchDot = 16.dp
+
+/** The Pro crown on a locked swatch's corner badge: Sample's 13. */
+private val SwatchCrown = 13.dp
+
+/** The Pro crown in the middle of a locked swatch's 16 dot, white like the tick. */
+private val SwatchDotCrown = 10.dp
+
+/** Wider than its parent by [horizontal] on each side and shorter by [vertical] on each: the touch boxes overhang. */
+private fun Modifier.bleed(horizontal: Dp, vertical: Dp): Modifier = layout { measurable, constraints ->
+    val hx = horizontal.roundToPx()
+    val vy = vertical.roundToPx()
+    val w = constraints.maxWidth + 2 * hx
+    val p = measurable.measure(constraints.copy(minWidth = w, maxWidth = w))
+    layout(constraints.maxWidth, (p.height - 2 * vy).coerceAtLeast(0)) { p.placeRelative(-hx, -vy) }
+}
+
+/** The other theme's colours, from the page rule and the same primary. */
+private fun KitColors.counterpart(): KitColors {
+    val toDark = !dark
+    val o = primary.convert(ColorSpaces.Oklab)
+    val hue = Math.toDegrees(atan2(o.component3().toDouble(), o.component2().toDouble())).toFloat()
+    val s = KitSurfaces.of(hue, toDark, primary)
+    return copy(
+        page = s.page,
+        card = s.card,
+        edge = s.edge,
+        sub = s.sub,
+        barLifted = s.barLifted,
+        ink = if (toDark) Color(0xFFECEFF2) else Color(0xFF14181C),
+        dark = toDark,
+    )
+}

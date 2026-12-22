@@ -37,7 +37,15 @@ TRANSIENT = (TimeoutError, socket.timeout, ssl.SSLError, ConnectionError)
 def credentials(ctx, secret, scopes):
     from google.oauth2 import service_account
     info = ctx.secrets.json(secret)
-    return service_account.Credentials.from_service_account_info(info, scopes=list(scopes))
+    try:
+        creds = service_account.Credentials.from_service_account_info(info, scopes=list(scopes))
+        if not all(isinstance(info.get(k), str) and info[k].strip() for k in ('client_email', 'token_uri')):
+            raise ValueError
+        return creds
+    except Exception:
+        # The parser can include key material in its error. Never echo it.
+        raise CredentialMissing(f'{secret} is not a usable service account', code='BAD_CREDENTIAL',
+                                hint=f'Check MKIT_{secret}_JSON_BASE64 and the service account key.') from None
 
 
 def service_account_project(ctx, secret=FIREBASE):

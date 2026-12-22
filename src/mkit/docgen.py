@@ -4,7 +4,7 @@ The reference is built from the same declarations the CLI is built from, so
 it cannot describe a flag that does not exist. tests/test_docs.py fails when
 the committed file is stale; `python scripts/gen_docs.py` rewrites it.
 """
-from . import __version__
+from . import __version__, catalog
 from .registry import GROUPS, REGISTRY, RISKS
 
 RISK_NOTE = {
@@ -21,7 +21,8 @@ SECTIONS = (
     ('Money', ('products', 'prices')),
     ('Insight', ('stats', 'vitals', 'crashes', 'reviews', 'aso')),
     ('Firebase', ('rules', 'config', 'remoteconfig', 'firebase')),
-    ('About mkit', ('doctor', 'commands', 'schema', 'manual', 'guide', 'init', 'self')),
+    ('UI kit', ('ui',)),
+    ('About mkit', ('features', 'use', 'company', 'doctor', 'commands', 'schema', 'manual', 'guide', 'init', 'self')),
 )
 
 
@@ -35,7 +36,7 @@ def _usage(cmd):
             parts.append(f'[-{a.short}]' if a.short and not a.long
                          else f'[-{a.short}|{flag}]' if a.short else f'[{flag}]')
         else:
-            parts.append(f'[{flag} {a.name.upper()}]')
+            parts.append(f'[{flag} {a.name.upper()}{"..." if a.nargs == "+" else ""}]')
     return ' '.join(parts)
 
 
@@ -76,6 +77,11 @@ def render():
         for c in cmds:
             lines += ['', f'### mkit {c.name}', '', f'`{c.risk}`'
                       + (f', needs `[{"]`, `[".join(c.needs)}]` in mkit.toml' if c.needs else ''), '']
+            key = catalog.command_id(c.name)
+            if key:
+                targets = catalog.TARGETS.get(c.name, {})
+                selection = ' or '.join(targets.values()) if targets else key
+                lines += [f'Project selection with `[use]` is `{selection}`.', '']
             text = c.description or c.summary
             # Collapse the whitespace rather than swapping newlines for spaces: a
             # source file checked out with CRLF leaves a stray carriage return in
@@ -98,3 +104,39 @@ def render():
     group_lines = [f'- `{g}`: {s}' for g, s in sorted(GROUPS.items())]
     lines += ['', '## Command groups', ''] + group_lines + ['']
     return '\n'.join(lines)
+
+
+def render_groups():
+    lines = ['# Project feature catalog', '',
+             f'Generated from catalog revision {catalog.REVISION}. See [selection rules](config.md).', '',
+             '## Presets', '', 'All presets include essential commands. The default is `minimal-v1`.',
+             'The legacy preset follows configured tables and existing defaults.',
+             'The Compose standard excludes source. Integrity follows ownership.', '',
+             '| Preset | Compatible kinds | Starting selection |', '|---|---|---|']
+    for name, keys in catalog.PRESETS.items():
+        kinds = catalog.PRESET_KINDS.get(name, catalog.KINDS)
+        selection = ', '.join(keys) or ('table defaults' if name == 'legacy-v1' else 'essential only')
+        if name == 'compose-standard-v1':
+            selection += ' except ui.kit'
+        lines.append(f'| `{name}` | {", ".join(kinds)} | {selection} |')
+    for group in (k for k in catalog.CATALOG if '.' not in k):
+        lines += ['', f'## {catalog.CATALOG[group].label}', '',
+                  '| ID | Purpose | Kinds | Tables | Default | Since |',
+                  '|---|---|---|---|---|---|']
+        for key, item in sorted(catalog.CATALOG.items()):
+            if key.split('.')[0] != group:
+                continue
+            default = 'essential' if key in catalog.ESSENTIAL or key == 'core' else 'off'
+            if key.startswith('ui.integrity'):
+                default = 'owned files'
+            kinds = 'all' if item.platforms == catalog.KINDS else ', '.join(item.platforms)
+            purpose = item.help.split(' Automatically includes ')[0] if key in catalog.MODULES else item.help
+            lines.append(f'| `{key}` | {purpose} | {kinds} | {", ".join(item.requires)} | {default} | {item.since} |')
+    lines += ['', '## Compose module dependencies', '',
+              'Each ID starts with `ui.kit.`. Sync follows all direct dependencies recursively.', '',
+              '| Module | Kotlin files | Direct dependencies |', '|---|---|---|']
+    for key, spec in sorted(catalog.MODULES.items()):
+        deps = ', '.join(dep.removeprefix('ui.kit.') for dep in spec['deps']) or 'None'
+        files = ', '.join(spec['files'])
+        lines.append(f'| `{key.removeprefix("ui.kit.")}` | {files} | {deps} |')
+    return '\n'.join(lines + [''])

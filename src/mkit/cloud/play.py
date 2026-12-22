@@ -16,10 +16,11 @@ import os
 import re
 from pathlib import Path
 
-from .. import output
-from ..errors import Conflict, MkitError, NotFound, UsageError
+from .. import optional, output
+from ..errors import Conflict, MkitError, NeedsConfirm, NotFound, UsageError
 from . import auth
 
+_LOCAL = optional.load('local_extras')
 TRACKS = {'internal': 'internal', 'closed': 'alpha', 'open': 'beta',
           'prod': 'production', 'production': 'production'}
 LABELS = {'internal': 'internal testing', 'alpha': 'closed testing', 'beta': 'open testing',
@@ -40,12 +41,62 @@ MANUAL_REVIEW_NOTE = ('Play would not send these changes for review by itself (t
                       'rejected update or an open policy issue), so they are saved but not '
                       'submitted. Send them in Play Console > Publishing overview > Send '
                       'changes for review.')
+# Play's refusal of changesNotSentForReview itself: HTTP 400 "Changes are sent for
+# review automatically. The query parameter changesNotSentForReview must not be set."
+_HOLD_REFUSED = 'must not be set'
+HOLD_REFUSED = ("Play won't hold changes for this app right now; they would be sent for review "
+                'straight away. Run without --hold-review when you are ready to send, or make the '
+                'changes in Play Console.')
+# What Play says when changesInReviewBehavior=ERROR_IF_IN_REVIEW finds changes in review.
+_IN_REVIEW = re.compile(r'in review|under review|being reviewed|changesinreviewbehavior|'
+                        r'error_if_in_review', re.I)
+# The option that cancels a review on purpose, as promote, deploy and rollout spell it.
+CANCEL_FLAG = '--in-review cancel'
+IN_REVIEW_MODES = {'error': 'error', 'cancel': 'resubmit'}
 HELD_NOTE = ('held: not sent for review; send it in Play Console > Publishing overview > Send '
              'changes for review.')
+
+# What Play says (HTTP 403) when a release goes to a track that targets no countries: the production track of
+# a new app, until its Countries / regions tab has been filled in. It is not a permission problem.
+_NO_COUNTRIES = 'targeting no countries'
 
 NO_WEAR_TRACK = ('No Wear OS track exists on Play, so the watch bundle was not uploaded. Add it '
                  'once in Play Console > Test and release > Advanced settings > Form factors > '
                  'Wear OS, and opt in to the Wear OS review policy on that page.')
+
+
+COUNTRIES_BY_HAND = 'Add them in Play Console > Production > Countries / regions.'
+
+
+def no_countries(ctx, detail=None):
+    """The refusal for a production track that targets no countries: exit 6, saying how to fix it."""
+    fix = _LOCAL.countries_hint(ctx.project.package) if _LOCAL else COUNTRIES_BY_HAND + ' Then run this again.'
+    return NeedsConfirm(
+        'the production track targets no countries' + (f' (Play said: {detail})' if detail else ''),
+        code='PRODUCTION_NO_COUNTRIES',
+        hint='This is not a permission problem. ' + fix)
+
+
+def translate(ctx, error):
+    """auth.translate for a Play call, except Play's 403 for a track with no countries, which is its own
+    error (exit 6) that says how to set them."""
+    if _NO_COUNTRIES in auth.api_message(error).lower():
+        return no_countries(ctx, auth.api_message(error))
+    return auth.translate(error, 'Play')
+
+
+def production_countries(ctx, track='production'):
+    """What the production track targets, read from Play: {'countries': [codes], 'rest_of_world': bool}, or None
+    when Play would not say (the answer is then left to Play's own check at commit). Reads in an edit it discards."""
+    from googleapiclient.errors import HttpError
+    try:
+        with Edit(ctx) as edit:
+            got = edit.call(lambda e, p, i: e.countryavailability().get(packageName=p, editId=i, track=track),
+                            'read production countries')
+    except HttpError:
+        return None
+    return {'countries': [c.get('countryCode') for c in got.get('countries') or []],
+            'rest_of_world': bool(got.get('restOfWorld'))}
 
 
 def track_id(name):
@@ -161,9 +212,27 @@ class Edit:
                 raise
             self.manual_review = True
 
-    def commit(self, in_review='resubmit'):
-        """Commit. in_review='error' refuses instead of cancelling a review that
-        is already running (listing and product changes use that)."""
+    def _refusal(self, error, in_review, cancel_flag):
+        """The MkitError for a commit Play refused for a reason we can name, or None."""
+        message = auth.api_message(error)
+        if self.hold_review and _HOLD_REFUSED in message and _MANUAL_REVIEW in message:
+            # Never retry without the mark: that would send the changes for review.
+            return MkitError(HOLD_REFUSED, code='HOLD_REVIEW_REFUSED',
+                             hint='If [play] hold_review = true is set in mkit.toml, that holds '
+                                  'changes too; set it to false.')
+        if (in_review == 'error' and auth.status_of(error) < 500 and _MANUAL_REVIEW not in message
+                and _IN_REVIEW.search(message)):
+            how = f', or pass {cancel_flag} to cancel them and resubmit' if cancel_flag else ''
+            return Conflict('Play has changes in review (for example a declaration); wait for '
+                            f'review to finish{how}', hint=f'Play said: {message}',
+                            code='CHANGES_IN_REVIEW')
+        return None
+
+    def commit(self, in_review='error', cancel_flag=None):
+        """Commit. in_review='error' (the default) refuses instead of cancelling
+        changes that are already in review, such as a declaration; 'resubmit'
+        cancels them and sends everything again, and must be asked for by name.
+        cancel_flag is the option that asks for it, named in the refusal."""
         from googleapiclient.errors import HttpError
         kwargs = {}
         if in_review == 'error':
@@ -176,21 +245,27 @@ class Edit:
         try:
             run()
         except HttpError as error:
+            refusal = self._refusal(error, in_review, cancel_flag)
+            if refusal:
+                raise refusal from None
             if self.not_sent or _MANUAL_REVIEW not in str(error):
                 raise
             self.manual_review = True
-            run()
+            try:
+                run()
+            except HttpError as again:
+                raise (self._refusal(again, in_review, cancel_flag) or again) from None
         self.committed = True
         if self.hold_review:
             output.out.warn(HELD_NOTE)
         elif self.manual_review:
             output.out.warn(MANUAL_REVIEW_NOTE)
 
-    def finish(self, dry_run, in_review='resubmit'):
+    def finish(self, dry_run, in_review='error', cancel_flag=None):
         """Validate, then commit unless this is a dry run."""
         self.validate()
         if not dry_run:
-            self.commit(in_review)
+            self.commit(in_review, cancel_flag)
 
 
 # ------------------------------------------------------------------ tracks
@@ -347,7 +422,7 @@ def _media(path, chunk_mb):
 
 
 def upload_release(ctx, kind, track='internal', notes=None, dry_run=False, rollout=None,
-                   release_name=None, attempts=3):
+                   release_name=None, attempts=3, in_review='error'):
     """Upload every module's bundle (and mapping) and point its track at it.
 
     One release per form factor: Play refuses a watch bundle inside the phone's
@@ -412,13 +487,13 @@ def upload_release(ctx, kind, track='internal', notes=None, dry_run=False, rollo
                     results.append({'module': m.label, 'track': target, 'versionCode': code,
                                     'status': status})
                 if not dry_run:
-                    edit.commit()
+                    edit.commit(in_review, CANCEL_FLAG)
                 return results
         except HttpError as e:
             if _EDIT_EXPIRED in str(e) and attempt < attempts - 1:
                 out.warn(f'Play expired the edit mid-upload; starting again ({attempt + 1}/{attempts - 1})')
                 continue
-            raise auth.translate(e, 'Play') from None
+            raise translate(ctx, e) from None
 
 
 # ------------------------------------------------------------------ promote / rollout / status
@@ -432,11 +507,16 @@ def _source_release(releases):
     return None
 
 
-def promote(ctx, kind, source='internal', dest='prod', rollout=None, dry_run=False):
+def promote(ctx, kind, source='internal', dest='prod', rollout=None, dry_run=False,
+            notes=None, in_review='error', prepare=None):
     """Point `dest` at what `source` holds, for every form factor. No rebuild.
 
     The release name and "What's new" travel with the build: they are what the
-    testers saw and belong to that binary, not to today's working tree.
+    testers saw and belong to that binary, not to today's working tree. `notes`
+    (releaseNotes entries, as release_notes() reads them) replace the source's,
+    for a release that was uploaded by hand with none.
+    `prepare`: called once, before the edit is opened, when the destination is production (the caller
+    sets what a production release needs there, see commands/release.py).
     Returns [{"factor", "from", "to", "versionCodes", "status"}].
     """
     from googleapiclient.errors import HttpError
@@ -444,6 +524,8 @@ def promote(ctx, kind, source='internal', dest='prod', rollout=None, dry_run=Fal
         raise UsageError(f'from and to are both {dest}; nothing to promote')
     out = output.out
     factors = sorted({m.factor for m in kind.modules()}, key=lambda f: f != 'phone')
+    if prepare is not None and track_id(dest) == 'production':
+        prepare()
     try:
         with Edit(ctx) as edit:
             available = [t['track'] for t in edit.tracks()]
@@ -461,25 +543,30 @@ def promote(ctx, kind, source='internal', dest='prod', rollout=None, dry_run=Fal
                 for field in ('releaseNotes', 'name'):
                     if field in found:
                         release[field] = found[field]
-                if 'releaseNotes' not in release:
-                    out.warn(f'{factor}: no release notes on {src}; {dst} will show none')
+                if notes:
+                    release['releaseNotes'] = notes
+                    out.detail(f"{factor}: what's new for {len(notes)} locale(s) from the whatsnew files")
+                elif 'releaseNotes' not in release:
+                    out.warn(f'{factor}: the promoted release has no release notes; '
+                             'pass --notes whatsnew')
                 if rollout is not None and dst.endswith('production'):
                     release.update(status='inProgress', userFraction=rollout)
                 status = _stage(edit, dst, release)
                 out.detail(f'{factor}: versionCode {", ".join(found["versionCodes"])} {src} -> {dst} ({status})')
                 moved.append({'factor': factor, 'from': src, 'to': dst,
                               'versionCodes': found['versionCodes'], 'status': status,
-                              'name': found.get('name')})
+                              'name': found.get('name'),
+                              'notes': len(release.get('releaseNotes', []))})
             if not moved:
                 raise NotFound(f'nothing on {source} to promote', hint='`mkit status` shows every track.')
             if not dry_run:
-                edit.commit()
+                edit.commit(in_review, CANCEL_FLAG)
             return moved
     except HttpError as e:
-        raise auth.translate(e, 'Play') from None
+        raise translate(ctx, e) from None
 
 
-def rollout(ctx, track, action, fraction=None, dry_run=False):
+def rollout(ctx, track, action, fraction=None, dry_run=False, in_review='error'):
     """Change a staged rollout: set a fraction, halt, resume, or complete."""
     from googleapiclient.errors import HttpError
     target = track_id(track)
@@ -508,11 +595,11 @@ def rollout(ctx, track, action, fraction=None, dry_run=False):
             # everyone outside the rollout still gets.
             others = [r for r in releases if r is not staged and r.get('status') == 'completed']
             edit.set_track(target, others + [release] if action != 'complete' else [release])
-            edit.finish(dry_run)
+            edit.finish(dry_run, in_review, CANCEL_FLAG)
             return {'track': target, 'versionCodes': release['versionCodes'],
                     'status': release['status'], 'userFraction': release.get('userFraction')}
     except HttpError as e:
-        raise auth.translate(e, 'Play') from None
+        raise translate(ctx, e) from None
 
 
 def status(ctx):
@@ -529,4 +616,4 @@ def status(ctx):
                                  'notes': len(r.get('releaseNotes', []))})
             return rows
     except HttpError as e:
-        raise auth.translate(e, 'Play') from None
+        raise translate(ctx, e) from None

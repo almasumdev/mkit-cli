@@ -4,8 +4,8 @@ import os
 import subprocess
 from pathlib import Path
 
-from .. import kinds, safety, toolchain
-from ..cloud import auth, fbproject
+from .. import kinds, safe_env, safety, toolchain
+from ..cloud import auth, fbproject, playsigning
 from ..errors import DRIFT, MkitError, UsageError
 from ..registry import Arg, command, group
 
@@ -87,17 +87,80 @@ def fb_sha(ctx, args):
         ctx.out.line(f'{app.get("displayName") or app["packageName"]}  ({app["appId"]})', 'bold')
         for c in certs:
             ctx.out.line(f'  {c.get("certType")}  {c.get("shaHash")}')
-        ctx.out.line('Add the Play App Signing key too: Play Console > Setup > App signing.', 'dim')
+        ctx.out.line("`mkit firebase play-sha` shows Play App Signing's keys; `firebase sha-add --play` adds them.",
+                     'dim')
     return {'appId': app['appId'], 'certificates': certs}
 
 
-@command('firebase sha-add', 'Register a signing SHA-1/SHA-256 with Firebase (then pull the config)',
-         risk='write', needs=('firebase',), args=(Arg('sha', 'fingerprint, with or without colons', kind='positional'),))
+VERSION_CODE = Arg('version_code', 'the bundle to read the keys from (default: the newest uploaded)', type=int)
+
+
+def _play_keys_with_state(ctx, version_code):
+    """Play's signing keys, each marked with whether Firebase has its SHA-1 and SHA-256."""
+    found = playsigning.play_keys(ctx, version_code)
+    app, certs = fbproject.sha_list(ctx)
+    have = {fbproject.cert_key(c) for c in certs}
+    for key in found['keys']:
+        key['sha1_registered'] = ('SHA_1', playsigning.plain(key['sha1'])) in have
+        key['sha256_registered'] = ('SHA_256', playsigning.plain(key['sha256'])) in have
+    return found, app
+
+
+@command('firebase play-sha', "Show Play App Signing's SHA-1/SHA-256 and whether Firebase has them",
+         risk='read', needs=('play', 'firebase'), args=(VERSION_CODE,),
+         description='Asks Play for the APKs it generated from the newest uploaded bundle, reads the '
+                     'signing certificate of one per key (its SHA-256 comes from Play, its SHA-1 from the '
+                     'APK, read with apksigner from the Android SDK) and compares both with what Firebase '
+                     'has. The APK is downloaded to a temporary folder and deleted. Changes nothing.')
+def fb_play_sha(ctx, args):
+    found, app = _play_keys_with_state(ctx, args.version_code)
+    if not ctx.out.json:
+        ctx.out.line(f'{app.get("displayName") or app["packageName"]}  versionCode {found["versionCode"]}', 'bold')
+        for key in found['keys']:
+            for label, field in (('SHA-1', 'sha1'), ('SHA-256', 'sha256')):
+                state = 'in Firebase' if key[f'{field}_registered'] else 'missing in Firebase'
+                ctx.out.line(f'  {label}  {key[field]}  ({state})')
+        if not all(k['sha1_registered'] and k['sha256_registered'] for k in found['keys']):
+            ctx.out.line('`mkit firebase sha-add --play` registers the missing ones.', 'dim')
+    return {'appId': app['appId'], **found}
+
+
+@command('firebase sha-add', 'Register a signing SHA-1/SHA-256 with Firebase, or with --play every Play App '
+                             'Signing key (then pull the config)',
+         risk='write', needs=('firebase',),
+         args=(Arg('sha', 'fingerprint, with or without colons', kind='positional', nargs='?'),
+               Arg('play', "register Play App Signing's keys (found through Play) instead of a fingerprint",
+                   kind='flag'),
+               VERSION_CODE))
 def fb_sha_add(ctx, args):
+    if args.play:
+        if args.sha:
+            raise UsageError('give a fingerprint or --play, not both', code='BAD_ARGS')
+        ctx.require('play')
+        return _sha_add_play(ctx, args.version_code)
+    if not args.sha:
+        raise UsageError('give a fingerprint, or --play to register the Play App Signing keys',
+                         code='BAD_ARGS')
     result = fbproject.sha_add(ctx, args.sha)
     if not ctx.out.json:
         ctx.out.line(('added ' if result['changed'] else 'already registered: ') + result['certType'])
     return result
+
+
+def _sha_add_play(ctx, version_code):
+    found = playsigning.play_keys(ctx, version_code)
+    certificates = []
+    for key in found['keys']:
+        for sha in (key['sha1'], key['sha256']):
+            certificates.append(fbproject.sha_add(ctx, sha))
+    path, changed = _write_config(ctx)
+    if not ctx.out.json:
+        for c in certificates:
+            ctx.out.line(f'  {c["certType"]} {"added" if c["changed"] else "already there"}  '
+                         f'{playsigning.pretty(c["shaHash"])}')
+        ctx.out.line(f'{"wrote" if changed else "unchanged"} {path}')
+    return {'versionCode': found['versionCode'], 'certificates': certificates, 'file': str(path),
+            'config_changed': changed, 'changed': any(c['changed'] for c in certificates)}
 
 
 def _write_config(ctx, out=None):
@@ -131,7 +194,7 @@ def _debug_key_fingerprints(ctx):
     keytool = jdk / 'bin' / ('keytool.exe' if os.name == 'nt' else 'keytool')
     result = subprocess.run([str(keytool), '-list', '-v', '-keystore', str(keystore),
                              '-alias', 'androiddebugkey', '-storepass', 'android', '-keypass', 'android'],
-                            capture_output=True, text=True, timeout=60)
+                            capture_output=True, text=True, timeout=60, env=safe_env.build_env(ctx))
     return fbproject.parse_fingerprints(result.stdout) if result.returncode == 0 else {}
 
 
@@ -175,7 +238,7 @@ def share(ctx, args):
     out.step('Build release bundle')
     if not args.no_build:
         jdk = toolchain.find_jdk(ctx.project)
-        kind.bundle(dict(os.environ, JAVA_HOME=jdk))
+        kind.bundle(safe_env.build_env(ctx, JAVA_HOME=jdk))
     module = kind.modules()[0]
     if not module.aab.is_file():
         raise MkitError(f'no bundle at {module.aab}', code='NO_BUNDLE')

@@ -4,6 +4,9 @@ A handset's own firmware writes thousands of lines a minute. An unfiltered strea
 your app in any useful sense, so `mkit run -l` and `mkit logs` narrow to the app and `--all` is
 how you ask for the rest.
 """
+import sys
+import types
+
 import pytest
 
 from mkit import device
@@ -155,3 +158,63 @@ def test_without_a_rebuild_shift_r_still_just_relaunches(spy, one_restart):
     device.follow_logs(adb, 'serial', 'com.example.demo', [])
 
     assert one_restart == ['launch']
+
+
+def test_logcat_does_not_inherit_the_keyboard(monkeypatch):
+    # adb reading stdin swallows the keypresses meant for Shift+R.
+    kwargs = {}
+
+    def popen(argv, *a, **k):
+        kwargs.update(k)
+        return Process()
+
+    monkeypatch.setattr(device.subprocess, 'Popen', popen)
+    device.follow_logs(FakeAdb(''), 'serial', 'com.example.demo', [], restart=False)
+    assert kwargs.get('stdin') is device.subprocess.DEVNULL
+
+
+def test_a_terminal_is_put_back_before_the_restart_runs(monkeypatch):
+    """On a TTY the wait uses cbreak and must restore the terminal before it returns R."""
+    events = []
+    fake_termios = types.SimpleNamespace(
+        TCSADRAIN=1,
+        tcgetattr=lambda fd: events.append('get') or ['saved'],
+        tcsetattr=lambda fd, when, attrs: events.append(('set', attrs)))
+    fake_tty = types.SimpleNamespace(setcbreak=lambda fd: events.append('cbreak'))
+    fake_select = types.SimpleNamespace(select=lambda r, w, x, t: (r, [], []))
+
+    monkeypatch.setattr(device.os, 'name', 'posix')
+    monkeypatch.setitem(sys.modules, 'termios', fake_termios)
+    monkeypatch.setitem(sys.modules, 'tty', fake_tty)
+    monkeypatch.setitem(sys.modules, 'select', fake_select)
+    monkeypatch.setattr(device, '_tty_fd', lambda: 7)
+    monkeypatch.setattr(device.os, 'read', lambda fd, n: b'R', raising=False)
+
+    assert device._wait_for_restart(Process_running(), True) is True
+    assert events == ['get', 'cbreak', ('set', ['saved'])]
+
+
+def test_a_terminal_is_put_back_when_ctrl_c_arrives(monkeypatch):
+    events = []
+    fake_termios = types.SimpleNamespace(
+        TCSADRAIN=1,
+        tcgetattr=lambda fd: ['saved'],
+        tcsetattr=lambda fd, when, attrs: events.append('restored'))
+    fake_tty = types.SimpleNamespace(setcbreak=lambda fd: None)
+
+    def interrupt(r, w, x, t):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(device.os, 'name', 'posix')
+    monkeypatch.setitem(sys.modules, 'termios', fake_termios)
+    monkeypatch.setitem(sys.modules, 'tty', fake_tty)
+    monkeypatch.setitem(sys.modules, 'select', types.SimpleNamespace(select=interrupt))
+    monkeypatch.setattr(device, '_tty_fd', lambda: 7)
+
+    assert device._wait_for_restart(Process_running(), True) is False
+    assert events == ['restored']
+
+
+class Process_running(Process):
+    def poll(self):
+        return None

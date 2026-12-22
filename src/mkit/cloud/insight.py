@@ -12,6 +12,7 @@ import io
 from collections import defaultdict
 from datetime import date, timedelta
 
+from .. import company
 from ..errors import CredentialMissing, MkitError, UsageError
 from . import auth
 
@@ -21,12 +22,13 @@ REPORTING = 'https://playdeveloperreporting.googleapis.com/v1beta1'
 # ------------------------------------------------------------------ bulk reports
 
 def _bucket(ctx):
-    bucket = ctx.project.get('play.reports_bucket') or ctx.secrets.value('MKIT_PLAY_REPORTS_BUCKET')
+    # One resolver for the check and for this: a bound app only ever reads its own company's bucket.
+    bucket, _ = company.reports_bucket(ctx.project, ctx.secrets)
     if not bucket:
         raise UsageError('no reports bucket', code='NO_BUCKET',
                          hint='Set MKIT_PLAY_REPORTS_BUCKET in ~/.mkit/.env (Play Console > Download '
                               'reports > copy the Cloud Storage URI, the part after gs://).')
-    return bucket.removeprefix('gs://').strip('/')
+    return bucket
 
 
 def _decode(raw):

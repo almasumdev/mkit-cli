@@ -154,6 +154,18 @@ def _stop(process):
             process.kill()
 
 
+def _tty_fd():
+    """stdin's file descriptor when it is a terminal we can switch to cbreak, else None."""
+    try:
+        if sys.stdin.isatty():
+            import termios  # noqa: F401  (POSIX only)
+            import tty  # noqa: F401
+            return sys.stdin.fileno()
+    except (ImportError, AttributeError, OSError, ValueError):
+        pass
+    return None
+
+
 def _wait_for_restart(process, restart):
     """True when R was pressed, False when the stream ended or Ctrl+C arrived."""
     try:
@@ -165,10 +177,27 @@ def _wait_for_restart(process, restart):
                 time.sleep(0.05)
         else:
             import select
-            while process.poll() is None:
-                ready, _, _ = select.select([sys.stdin], [], [], 0.1)
-                if restart and ready and sys.stdin.read(1) == 'R':
-                    return True
+            fd = _tty_fd()
+            if fd is None:
+                while process.poll() is None:
+                    ready, _, _ = select.select([sys.stdin], [], [], 0.1)
+                    if restart and ready and sys.stdin.read(1) == 'R':
+                        return True
+            else:
+                # A terminal in its normal line mode hands over nothing until Enter, so the key
+                # would sit unseen. cbreak delivers each key at once and keeps Ctrl+C. It is put
+                # back before this returns, so a rebuild's output and prompts behave normally.
+                import termios
+                import tty
+                saved = termios.tcgetattr(fd)
+                try:
+                    tty.setcbreak(fd)
+                    while process.poll() is None:
+                        ready, _, _ = select.select([fd], [], [], 0.1)
+                        if restart and ready and os.read(fd, 1).decode(errors='ignore') == 'R':
+                            return True
+                finally:
+                    termios.tcsetattr(fd, termios.TCSADRAIN, saved)
     except KeyboardInterrupt:
         pass
     return False
@@ -198,7 +227,9 @@ def follow_logs(adb, device, package, tags, restart=True, everything=False, rebu
              else 'following logs; Ctrl+C stops', 'dim')
 
     while True:
-        process = subprocess.Popen(_logcat_argv(adb, device, package, tags, everything))
+        # stdin goes to nothing so adb cannot swallow the keypresses meant for Shift+R.
+        process = subprocess.Popen(_logcat_argv(adb, device, package, tags, everything),
+                                   stdin=subprocess.DEVNULL)
         try:
             asked = _wait_for_restart(process, restart)
         finally:

@@ -64,6 +64,10 @@ packages = ["src/mkit"]
 "docs/store.md" = "mkit/_guides/store.md"
 "docs/store-art.md" = "mkit/_guides/store-art.md"
 "docs/news-topics.md" = "mkit/_guides/news-topics.md"
+"docs/setup.md" = "mkit/_guides/setup.md"
+"docs/ui-standard.md" = "mkit/_guides/ui-standard.md"
+"docs/ui-sections.md" = "mkit/_guides/ui-sections.md"
+"docs/branches.md" = "mkit/_guides/branches.md"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

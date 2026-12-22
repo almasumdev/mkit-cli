@@ -1,0 +1,134 @@
+package mkit.ui
+
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Icon
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.sin
+
+/*
+ * Pro's small marks (docs/ui-guide, Pro area and Row "Pro tag"): the drawn crown, the tag that sits
+ * beside a locked feature, and the gold "owned" chip. The crown is KitIcons.crown, never an icon
+ * font's. Colours are ProGold: the same in light and dark and in every palette.
+ */
+
+/**
+ * The Pro crown at [size], tinted [tint] (the gold the guide uses on a plain background is
+ * [ProGold.Gold2]). [turned] leans it 12 degrees, as the crown on the Pro dialog does.
+ */
+@Composable
+fun ProCrown(
+    size: Dp,
+    modifier: Modifier = Modifier,
+    tint: Color = ProGold.Gold2,
+    turned: Boolean = false,
+) {
+    Icon(
+        imageVector = KitIcons.crown,
+        contentDescription = null,
+        modifier = modifier
+            .size(size)
+            .then(if (turned) Modifier.rotate(12f) else Modifier),
+        tint = tint,
+    )
+}
+
+/**
+ * The Pro tag: the crown alone (16) in a 24 box, in Pro gold, no word and no outline. The touch area
+ * is 48 and only the 24 circle shows the press ripple. [label] is the screen-reader name ("Pro").
+ *
+ * The visible 24 is reported through the row's alignment lines, so a custom layout that reads
+ * [VisualTop] and [VisualBottom] centres and sizes by what you see, not by the 48.
+ */
+@Composable
+fun ProTag(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    label: String = "Pro",
+) {
+    TapBox(
+        visible = RowTagVisible,
+        shape = CircleShape,
+        onClick = onClick,
+        label = label,
+        modifier = modifier.visualVertical(RowTagVisible),
+    ) {
+        ProCrown(16.dp)
+    }
+}
+
+/**
+ * The gold chip that says what the user owns ("Lifetime", "Monthly"): 28 high at least, gold
+ * gradient, ink label 13 / 700, the crown inline before the first word (1.15em, centred on the first
+ * line). Padding 3 vertical, 9 at the start and 12 at the end. The label wraps in full instead of
+ * cutting.
+ */
+@Composable
+fun OwnedChip(text: String, modifier: Modifier = Modifier) {
+    val shape = RoundedCornerShape(14.dp)
+    val type = Kit.type
+    val style = remember(type) {
+        type.button.copy(fontSize = 13.sp, fontWeight = FontWeight.Bold, lineHeight = (13f * 1.3f).sp)
+    }
+    Box(
+        modifier = modifier
+            .heightIn(min = 28.dp)
+            .clip(shape)
+            .chipGold()
+            .padding(start = 9.dp, end = 12.dp, top = 3.dp, bottom = 3.dp),
+        contentAlignment = Alignment.CenterStart,
+    ) {
+        InlineIconText(
+            text = text,
+            icon = KitIcons.crown,
+            style = style,
+            color = ProGold.Ink,
+            iconTint = ProGold.Ink,
+        )
+    }
+}
+
+/** CSS `linear-gradient(135deg, gold1, gold2)`: the gradient line at 135 degrees, corners at 0 and 100%. */
+private fun Modifier.chipGold(): Modifier = drawWithCache {
+    val brush = proGradient(size, 135f, listOf(0f to ProGold.Gold1, 1f to ProGold.Gold2))
+    onDrawBehind { drawRect(brush) }
+}
+
+/**
+ * A brush that paints like CSS `linear-gradient(<angle>deg, stops)` on a box of [size]: the gradient
+ * line runs at [angleDeg] through the centre and is as long as it takes for the corners to land on
+ * 0 and 100%. (A plain corner to corner gradient bends with the box's shape.)
+ */
+internal fun proGradient(size: Size, angleDeg: Float, stops: List<Pair<Float, Color>>): Brush {
+    val a = Math.toRadians(angleDeg.toDouble())
+    val dx = sin(a).toFloat()
+    val dy = (-cos(a)).toFloat()
+    val len = abs(size.width * dx) + abs(size.height * dy)
+    val c = Offset(size.width / 2f, size.height / 2f)
+    val half = Offset(dx * len / 2f, dy * len / 2f)
+    return Brush.linearGradient(
+        *stops.toTypedArray(),
+        start = c - half,
+        end = c + half,
+    )
+}

@@ -7,7 +7,7 @@ processing, and a look at more builds than `mkit status` shows.
 """
 from pathlib import Path
 
-from .. import kinds, platforms, safety
+from .. import kinds, platforms, safe_env, safety
 from ..cloud import appstore, play
 from ..errors import NotFound
 from ..registry import Arg, command, group
@@ -46,8 +46,13 @@ def testflight_upload(ctx, args):
         raise NotFound('no IPA to upload' + (f' at {ipa}' if ipa else ' in build/ios/ipa'),
                        hint='`mkit deploy --platform ios` builds and uploads one.', code='NO_IPA')
     version, build = appstore.ipa_version(ipa)
-    safety.confirm(ctx, f'Upload {ctx.project.name} {version} ({build}) to TestFlight',
-                   [f'bundle id {appstore.bundle_id(ctx.project)}', str(ipa)])
+    # The bundle id inside the file, not the one the config hopes for: that is the app Apple gets.
+    # A company's app must be its own (configured id and company prefix) before anything is sent.
+    configured = appstore.bundle_id(ctx.project)
+    real = safe_env.require_ipa(ctx.project, ipa, configured)
+    # A company's app shows the id read from the file; with no company the text is what it always was.
+    shown = f'bundle id {real} (inside the IPA)' if real is not None else f'bundle id {configured}'
+    safety.confirm(ctx, f'Upload {ctx.project.name} {version} ({build}) to TestFlight', [shown, str(ipa)])
     out = ctx.out
     out.start(f'{ctx.project.name} TestFlight upload', 1, f'{version} ({build})'
               + (' (dry run)' if ctx.dry_run else ''))
@@ -75,7 +80,8 @@ def testflight_notes(ctx, args):
     if not notes:
         raise NotFound("no what's new files", hint='Set [store] whatsnew_dir and write one per language.',
                        code='NO_NOTES')
-    play.check_note_style(notes)
+    if ctx.project.allows('release.checks.note-style'):
+        play.check_note_style(notes)
     texts = appstore.match_notes(notes, appstore.beta_locales(client))
     if not texts:
         raise NotFound("no what's new file matches a TestFlight language", code='NO_NOTES')

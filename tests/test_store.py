@@ -57,7 +57,7 @@ def test_prices_end_in_99_and_never_below_anchor():
     assert inr == 499.0 and inr / 94.79 >= 4.99
     assert money.price_for(PRICING, 'BDT', 0.99) == 199.0
     jpy = money.price_for(PRICING, 'JPY', 4.99)
-    assert str(jpy).endswith('.99') and jpy / 150 >= 4.99
+    assert jpy == 799.0 and jpy / 150 >= 4.99          # a zero-decimal currency is whole units
 
 
 def test_money_units_and_nanos_round_trip():

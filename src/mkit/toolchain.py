@@ -208,3 +208,28 @@ def gradlew(android_dir):
         raise MkitError(f'no Gradle wrapper at {path}', code='TOOL_MISSING',
                         hint='Commit the Gradle wrapper (gradlew, gradlew.bat, gradle/wrapper).')
     return str(path)
+
+
+def _numbered(path):
+    nums = re.findall(r'\d+', path.name)
+    return tuple(int(n) for n in nums) or (0,)
+
+
+def sdk_tools(root):
+    """{aapt2, zipalign, apksigner, android_jar} from the Android SDK, or a MkitError naming what is missing."""
+    sdk = sdk_dir(root)
+    if not sdk:
+        raise MkitError('the Android SDK was not found', code='TOOL_MISSING',
+                        hint='Set ANDROID_HOME or sdk.dir in local.properties.')
+    tools = sorted((p for p in (sdk / 'build-tools').glob('*') if (p / f'aapt2{EXE}').is_file()),
+                   key=_numbered, reverse=True)
+    jars = sorted((p for p in (sdk / 'platforms').glob('android-*') if (p / 'android.jar').is_file()),
+                  key=_numbered, reverse=True)
+    if not tools or not jars:
+        raise MkitError('the Android SDK has no build-tools with aapt2, or no platform with android.jar',
+                        code='TOOL_MISSING', hint='Install them in the SDK Manager (Build-Tools and a Platform).')
+    bt = tools[0]
+    signer = bt / ('apksigner.bat' if os.name == 'nt' else 'apksigner')
+    align = bt / f'zipalign{EXE}'
+    return {'aapt2': str(bt / f'aapt2{EXE}'), 'apksigner': str(signer),
+            'zipalign': str(align) if align.is_file() else None, 'android_jar': str(jars[0] / 'android.jar')}

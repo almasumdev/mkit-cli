@@ -3,7 +3,7 @@ import os
 import sys
 
 from .. import device as dev
-from .. import idevice, kinds, platforms, proc, toolchain
+from .. import idevice, kinds, platforms, proc, safe_env, toolchain
 from ..errors import MkitError, UsageError
 from ..git import BUMP_PREFIX, Repo
 from ..registry import Arg, command
@@ -51,7 +51,7 @@ def run(ctx, args):
         return _run_ios(ctx, args, kind)
     adb = dev.Adb(project.root)
     serial = dev.pick(adb, 'phone' if args.phone else 'emulator' if args.emulator else None, args.device)
-    env = dict(os.environ, ANDROID_SERIAL=serial)
+    env = safe_env.build_env(ctx, ANDROID_SERIAL=serial)
     model = adb.model(serial)
     variant = 'release' if args.release else 'debug'
     package = kind.installed_package(args.release)
@@ -69,9 +69,11 @@ def run(ctx, args):
         if args.clean:
             dev.clean_state(adb, serial, package)
         out.line(f'flutter run on {model} ({serial})   r hot reload, R hot restart, q quit', 'bold')
-        ctx.exit_code = proc.interactive(
-            [toolchain.tool('flutter'), 'run', '-d', serial] + (['--release'] if args.release else []),
-            cwd=project.root, env=env)
+        with kind.define_flags() as defines:
+            ctx.exit_code = proc.interactive(
+                [toolchain.tool('flutter'), 'run', '-d', serial] + (['--release'] if args.release else [])
+                + defines,
+                cwd=project.root, env=env)
         return {'device': serial, 'flutter_run': True}
 
     if args.test:
@@ -153,7 +155,7 @@ def _run_ios(ctx, args, kind):
     if args.logs:
         out.warn('-l follows Android logcat; on iOS the app log is in flutter run')
     bundle = kind.ios_bundle_id()
-    env = dict(os.environ)
+    env = safe_env.build_env(ctx)
     where = f'{device["model"]} ({device["id"]})'
 
     if args.test:
@@ -167,9 +169,11 @@ def _run_ios(ctx, args, kind):
         if args.clean:
             idevice.uninstall(device, bundle)
         out.line(f'flutter run on {where}   r hot reload, R hot restart, q quit', 'bold')
-        ctx.exit_code = proc.interactive(
-            [toolchain.tool('flutter'), 'run', '-d', device['id']] + (['--release'] if args.release else []),
-            cwd=project.root, env=env)
+        with kind.define_flags() as defines:
+            ctx.exit_code = proc.interactive(
+                [toolchain.tool('flutter'), 'run', '-d', device['id']] + (['--release'] if args.release else [])
+                + defines,
+                cwd=project.root, env=env)
         return {'device': device['id'], 'platform': 'ios', 'flutter_run': True}
 
     variant = 'debug' if simulator else 'release'
@@ -347,7 +351,9 @@ def gradle(ctx, args):
         raise UsageError('name at least one Gradle task, e.g. mkit gradle :app:lintDebug')
     kind = kinds.for_project(ctx.project)
     jdk = toolchain.find_jdk(ctx.project)
-    env = dict(os.environ, JAVA_HOME=jdk)
-    ctx.exit_code = proc.interactive([toolchain.gradlew(kind.android_dir), *args.tasks],
+    env = safe_env.build_env(ctx, JAVA_HOME=jdk)
+    kind.pin_flutter_sdk_for_gradle()
+    ctx.exit_code = proc.interactive([toolchain.gradlew(kind.android_dir), *args.tasks,
+                                      *kind.gradle_args_for(args.tasks)],
                                      cwd=kind.android_dir, env=env)
     return {'tasks': args.tasks, 'exit': ctx.exit_code}

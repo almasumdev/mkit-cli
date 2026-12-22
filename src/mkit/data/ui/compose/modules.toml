@@ -1,0 +1,120 @@
+["ui.kit.theme"]
+files = ["KitTheme.kt", "KitColors.kt", "KitType.kt", "KitRoom.kt", "KitMotion.kt"]
+deps = []
+
+["ui.kit.surfaces"]
+files = ["KitSurfaces.kt"]
+deps = []
+
+["ui.kit.icons"]
+files = ["KitIcons.kt"]
+deps = []
+
+["ui.kit.text"]
+files = ["InlineIconText.kt"]
+deps = []
+
+["ui.kit.touch"]
+files = ["Tap.kt"]
+deps = []
+
+["ui.kit.row-layout"]
+files = ["RowLayout.kt"]
+deps = ["ui.kit.touch"]
+
+["ui.kit.rows"]
+files = ["Row.kt"]
+deps = ["ui.kit.buttons", "ui.kit.chips", "ui.kit.icons", "ui.kit.pro-marks", "ui.kit.row-layout", "ui.kit.text", "ui.kit.theme", "ui.kit.touch"]
+
+["ui.kit.tile-row"]
+files = ["TileRow.kt"]
+deps = ["ui.kit.row-layout", "ui.kit.theme"]
+
+["ui.kit.trailing"]
+files = ["Trailing.kt"]
+deps = ["ui.kit.row-layout", "ui.kit.text", "ui.kit.theme"]
+
+["ui.kit.buttons"]
+files = ["Buttons.kt"]
+deps = ["ui.kit.row-layout", "ui.kit.text", "ui.kit.theme", "ui.kit.touch"]
+
+["ui.kit.chips"]
+files = ["Chips.kt"]
+deps = ["ui.kit.icons", "ui.kit.row-layout", "ui.kit.text", "ui.kit.theme"]
+
+["ui.kit.notice"]
+files = ["Notes.kt"]
+deps = ["ui.kit.icons", "ui.kit.row-layout", "ui.kit.text", "ui.kit.theme", "ui.kit.touch"]
+
+["ui.kit.inline-warn"]
+files = ["InlineWarn.kt"]
+deps = ["ui.kit.buttons", "ui.kit.icons", "ui.kit.notice", "ui.kit.row-layout", "ui.kit.theme", "ui.kit.touch"]
+
+["ui.kit.dialog"]
+files = ["Dialog.kt"]
+deps = ["ui.kit.buttons", "ui.kit.text", "ui.kit.theme"]
+
+["ui.kit.sheet"]
+files = ["Sheet.kt"]
+deps = ["ui.kit.icons", "ui.kit.screen", "ui.kit.text", "ui.kit.theme", "ui.kit.touch"]
+
+["ui.kit.page-bar"]
+files = ["PageBar.kt"]
+deps = ["ui.kit.icons", "ui.kit.text", "ui.kit.theme", "ui.kit.touch"]
+
+["ui.kit.screen"]
+files = ["KitScreen.kt"]
+deps = ["ui.kit.page-bar", "ui.kit.theme"]
+
+["ui.kit.heading"]
+files = ["SectionHeading.kt"]
+deps = ["ui.kit.text", "ui.kit.theme"]
+
+["ui.kit.grid"]
+files = ["Grid.kt"]
+deps = []
+
+["ui.kit.fab"]
+files = ["Fab.kt"]
+deps = ["ui.kit.pro-marks", "ui.kit.screen", "ui.kit.text", "ui.kit.theme", "ui.kit.touch"]
+
+["ui.kit.theme-card"]
+files = ["ThemeCard.kt"]
+deps = ["ui.kit.icons", "ui.kit.surfaces", "ui.kit.text", "ui.kit.theme", "ui.kit.touch"]
+
+["ui.kit.pro-marks"]
+files = ["ProMarks.kt"]
+deps = ["ui.kit.icons", "ui.kit.row-layout", "ui.kit.text", "ui.kit.theme", "ui.kit.touch"]
+
+["ui.kit.pro-banner"]
+files = ["ProBanner.kt"]
+deps = ["ui.kit.icons", "ui.kit.pro-marks", "ui.kit.row-layout", "ui.kit.text", "ui.kit.theme", "ui.kit.touch"]
+
+["ui.kit.pro"]
+files = ["ProContainer.kt", "ProParts.kt"]
+deps = ["ui.kit.buttons", "ui.kit.icons", "ui.kit.notice", "ui.kit.pro-marks", "ui.kit.rows", "ui.kit.sheet", "ui.kit.text", "ui.kit.theme", "ui.kit.touch"]
+
+["ui.kit.about"]
+files = ["About.kt"]
+deps = ["ui.kit.buttons", "ui.kit.icons", "ui.kit.page-bar", "ui.kit.rating", "ui.kit.row-layout", "ui.kit.screen", "ui.kit.text", "ui.kit.theme", "ui.kit.touch"]
+
+["ui.kit.rating"]
+files = ["Rating.kt"]
+deps = ["ui.kit.buttons", "ui.kit.dialog", "ui.kit.icons", "ui.kit.theme", "ui.kit.touch"]
+
+["ui.kit.update"]
+files = ["Update.kt"]
+deps = ["ui.kit.buttons", "ui.kit.dialog", "ui.kit.icons", "ui.kit.rows", "ui.kit.text", "ui.kit.theme", "ui.kit.touch"]
+
+["ui.kit.required-update"]
+files = ["RequiredUpdate.kt"]
+deps = ["ui.kit.buttons", "ui.kit.icons", "ui.kit.notice", "ui.kit.text", "ui.kit.theme", "ui.kit.update"]
+
+["ui.kit.play-store"]
+files = ["PlayStore.kt"]
+deps = []
+
+["ui.kit.previews"]
+gradle = ["androidx.compose.ui:ui-tooling-preview"]
+files = ["KitPreviews.kt"]
+deps = ["ui.kit.about", "ui.kit.buttons", "ui.kit.chips", "ui.kit.dialog", "ui.kit.fab", "ui.kit.grid", "ui.kit.heading", "ui.kit.icons", "ui.kit.inline-warn", "ui.kit.notice", "ui.kit.page-bar", "ui.kit.pro", "ui.kit.pro-banner", "ui.kit.pro-marks", "ui.kit.rating", "ui.kit.required-update", "ui.kit.row-layout", "ui.kit.rows", "ui.kit.screen", "ui.kit.sheet", "ui.kit.surfaces", "ui.kit.text", "ui.kit.theme", "ui.kit.theme-card", "ui.kit.touch", "ui.kit.update"]

@@ -101,6 +101,7 @@ never prints a secret. Every setting is documented in
 | **Money** | `products`, `prices` |
 | **Insight** | `stats`, `vitals`, `crashes`, `reviews`, `aso` |
 | **Firebase** | `rules`, `config`, `remoteconfig`, `firebase` |
+| **Set up** | `features`, `use`, `company`, `ui` |
 
 Every command, flag and example: [docs/commands.md](https://github.com/almasumdev/mkit-cli/blob/main/docs/commands.md),
 generated from the code so it cannot describe a flag that does not exist.
@@ -129,6 +130,18 @@ Building and uploading needs macOS with Xcode. Everywhere else, an app on both
 stores ships Android and skips iOS with a warning. The Play-side store commands
 (`listing`, `datasafety`, `products`, `stats`, `vitals`) have no App Store
 counterpart yet; `mkit manual` lists what to do in App Store Connect instead.
+
+## Choosing features, companies and the UI kit
+
+All three are optional:
+
+- **Features.** A `[use]` table picks what a project uses, down to a single rule.
+  `mkit features` shows the result and `mkit guide setup` explains it.
+- **Companies.** `mkit company new` makes a profile per developer account, so one
+  machine can ship for several without mixing their keys. mkit refuses to run when
+  an app and its credentials do not belong together.
+- **UI kit.** `mkit ui sync` copies a Jetpack Compose kit into a native Android app
+  as source, and `mkit ui check` finds hand edits.
 
 ## Guides
 
@@ -173,7 +186,9 @@ and what an agent must never do.
 | [docs/pro-ask.md](https://github.com/almasumdev/mkit-cli/blob/main/docs/pro-ask.md) | asking free users to get Pro: when, how often, what it says (`mkit guide pro`) |
 | [docs/aso.md](https://github.com/almasumdev/mkit-cli/blob/main/docs/aso.md) | being found on Play: the indexed fields, winnable keywords, the title |
 | [docs/support-replies.md](https://github.com/almasumdev/mkit-cli/blob/main/docs/support-replies.md) | answering users by email |
-| [docs/app-ui.md](https://github.com/almasumdev/mkit-cli/blob/main/docs/app-ui.md) | how an app is organised: colours, Pro, pickers, Settings |
+| [docs/setup.md](https://github.com/almasumdev/mkit-cli/blob/main/docs/setup.md) | choosing the features a project uses (`mkit guide setup`) |
+| [docs/ui-standard.md](https://github.com/almasumdev/mkit-cli/blob/main/docs/ui-standard.md) | the UI standard and the kit part for each rule (`mkit guide ui`) |
+| [docs/branches.md](https://github.com/almasumdev/mkit-cli/blob/main/docs/branches.md) | git branches: what `dev` and `main` hold (`mkit guide branches`) |
 | [docs/store.md](https://github.com/almasumdev/mkit-cli/blob/main/docs/store.md) | the `store/` folder: what lives where, in every language |
 | [docs/store-art.md](https://github.com/almasumdev/mkit-cli/blob/main/docs/store-art.md) | screenshots and the feature graphic, built from real captures |
 | [docs/in-app-update.md](https://github.com/almasumdev/mkit-cli/blob/main/docs/in-app-update.md) | how an app should check for updates: Play first, your policy second |
