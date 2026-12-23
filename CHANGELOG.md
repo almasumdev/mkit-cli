@@ -7,7 +7,7 @@ it rather than doing the wrong thing.
 
 ## Unreleased
 
-## 0.16.0 - 2026-12-23
+## 0.16.1 - 2026-12-23
 
 Everything since 0.8.0. Existing projects keep working without changes: the new
 tables and keys are all optional, except for the two changes listed first.

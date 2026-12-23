@@ -404,7 +404,7 @@ class Flutter(Kind):
             return
         value = 'flutter.sdk=' + str(bin_dir.parent).replace('\\', '\\\\')
         path = self.android_dir / 'local.properties'
-        raw = path.read_text(encoding='utf-8', newline='') if path.is_file() else ''
+        raw = path.read_bytes().decode('utf-8') if path.is_file() else ''
         newline = '\r\n' if '\r\n' in raw else '\n'
         lines = raw.split(newline) if raw else []
         for i, line in enumerate(lines):
